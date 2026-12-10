@@ -58,6 +58,8 @@ else:
                 raise SystemExit(7)
             stream["sink"] = 9 if args[2] == "rec" else 1
         elif args[0] == "set-sink-input-volume":
+            if args[2] == "100%" and path.with_name("fail-start-volume").exists():
+                raise SystemExit(7)
             if args[2] != "100%" and path.with_name("fail-volume").exists():
                 raise SystemExit(7)
             levels = [65536, 65536] if args[2:] == ["100%"] else list(map(int, args[2:]))
@@ -73,31 +75,91 @@ else:
 """
 
 DBUS = r"""
+import json
 import os
 from pathlib import Path
 import time
 
+fixture = Path(os.environ["AUDIO_PLAYERS"])
+matches = []
+handled = 0
+
+class DBusException(RuntimeError):
+    def get_dbus_name(self):
+        return str(self)
+
+class Match:
+    def __init__(self, callback, options):
+        self.callback = callback
+        self.options = options
+
+    def remove(self):
+        matches.remove(self)
+
+def dispatch():
+    global handled
+    for event in json.loads(fixture.read_text())["events"][handled:]:
+        for match in matches[:]:
+            options = match.options
+            sender = event["sender"]
+            if options["signal_name"] != event["signal"]:
+                continue
+            if "arg0" in options and options["arg0"] != event["args"][0]:
+                continue
+            if options.get("bus_name") != sender and not event.get("late"):
+                continue
+            keywords = {options["sender_keyword"]: sender} if "sender_keyword" in options else {}
+            match.callback(*event["args"], **keywords)
+        handled += 1
+        fixture.with_name("events-handled").write_text(str(handled))
+
 class SessionBus:
-    def list_names(self):
+    def call_blocking(self, bus_name, path, interface, method, signature, args, **kwargs):
         if os.environ.get("AUDIO_PLAYER") == "hanging":
             Path(os.environ["AUDIO_FIXTURE"]).with_name("player-wait").touch()
             time.sleep(60)
-        return [] if os.environ.get("AUDIO_PLAYER") == "missing" else ["org.mpris.MediaPlayer2.fixture"]
-    def get_object(self, *args):
-        return self
+        entries = json.loads(fixture.read_text())["players"]
+        if method == "GetNameOwner" and args[0] in entries:
+            return entries[args[0]]["owner"]
+        if method == "GetConnectionUnixProcessID":
+            for entry in entries.values():
+                if entry["owner"] == args[0]:
+                    return entry["pid"]
+        raise DBusException("org.freedesktop.DBus.Error.NameHasNoOwner")
+
+    def get_object(self, owner, path, **kwargs):
+        return Proxy(owner)
+
     def add_signal_receiver(self, *args, **kwargs):
-        pass
-    def Get(self, interface, key):
-        if key == "PlaybackStatus":
-            return os.environ.get("AUDIO_PLAYBACK", "Playing")
-        return {"mpris:trackid": "/fixture/1", "xesam:title": 'Fixture\t"track"\u0001',
-                "xesam:artist": ["Fixture"], "xesam:url": "fixture:track:1"}
+        match = Match(args[0], kwargs)
+        matches.append(match)
+        return match
+
+class Proxy:
+    def __init__(self, owner):
+        self.owner = owner
+
+    def Get(self, interface, key, **kwargs):
+        return self.GetAll(interface)[key]
+
+    def GetAll(self, interface, **kwargs):
+        entries = json.loads(fixture.read_text())["players"]
+        for entry in entries.values():
+            if entry["owner"] == self.owner:
+                return {"PlaybackStatus": os.environ.get("AUDIO_PLAYBACK", "Playing"),
+                        "Position": 0, "Rate": 1.0, **entry["properties"]}
+        raise DBusException("org.freedesktop.DBus.Error.NameHasNoOwner")
+
+    def Next(self, **kwargs):
+        with fixture.with_name("next-calls").open("a") as log:
+            print(self.owner, file=log)
 
 def Interface(obj, interface):
     return obj
 """
 
 GLIB = """
+import dbus
 import time
 
 callbacks = []
@@ -109,6 +171,7 @@ class MainLoop:
     def run(self):
         self.running = True
         while self.running:
+            dbus.dispatch()
             for entry in callbacks[:]:
                 due, delay, fn = entry
                 if time.monotonic() >= due:
@@ -162,14 +225,18 @@ class SessionTest(CommandTest):
         self.session = self.scratch / "trackrec-run/session.json"
         self.recording = self.session.with_name("recorder.status")
         self.fixture = self.scratch / "audio.json"
+        self.players_file = self.scratch / "players.json"
         self.log = self.scratch / "session.log"
         self.audio_state = {
             "sinks": [{"name": "speakers", "index": 1}],
             "sources": [], "modules": [], "sink-inputs": [self.stream(27)],
         }
         self.fixture.write_text(json.dumps(self.audio_state))
+        self.players = {"players": {"org.mpris.MediaPlayer2.fixture": self.player()}, "events": []}
+        self.players_file.write_text(json.dumps(self.players))
         self.env.update(XDG_RUNTIME_DIR=str(self.scratch), AUDIO_FIXTURE=str(self.fixture),
-                        REAL_FFMPEG=FFMPEG, PYTHONPATH=str(self.scratch / "modules"))
+                        AUDIO_PLAYERS=str(self.players_file), REAL_FFMPEG=FFMPEG,
+                        PYTHONPATH=str(self.scratch / "modules"))
         for path, text in (
             (self.bin / "pactl", PACTL),
             (self.bin / "ffmpeg", ENCODER),
@@ -183,12 +250,30 @@ class SessionTest(CommandTest):
             path.chmod(0o755)
 
     @staticmethod
-    def stream(index):
+    def stream(index, pid=4242):
         return {
             "index": index, "client": 55, "sink": 1, "channel_map": "front-left,front-right",
-            "properties": {"application.name": "fixture", "object.serial": str(index)},
+            "properties": {"application.name": "fixture", "object.serial": str(index),
+                           "application.process.id": str(pid)},
             "volume": {"front-left": {"value": 41000}, "front-right": {"value": 42000}},
         }
+
+    @staticmethod
+    def player(owner=":1.42", pid=4242, **properties):
+        properties.setdefault("Metadata", {
+            "mpris:trackid": "/fixture/1", "xesam:title": 'Fixture\t"track"\u0001',
+            "xesam:artist": ["Fixture"], "xesam:url": "fixture:track:1",
+        })
+        return {"owner": owner, "pid": pid, "properties": properties}
+
+    def update_players(self, *events):
+        self.players["events"].extend(events)
+        temporary = self.players_file.with_suffix(".updated")
+        temporary.write_text(json.dumps(self.players))
+        temporary.replace(self.players_file)
+
+    def wait_for_route(self):
+        return self.until(lambda: self.load(self.session).get("audio_route"))
 
     def load(self, path):
         return json.loads(path.read_text()) if path.exists() else {}
@@ -367,7 +452,7 @@ class SessionTest(CommandTest):
         self.assertEqual(self.stop().returncode, 0)
 
     def test_failed_start_releases_owned_sink_and_streams(self):
-        self.env["AUDIO_PLAYER"] = "missing"
+        (self.scratch / "fail-start-volume").touch()
         runner = self.start("--listen")
         self.assertNotEqual(runner.wait(timeout=7), 0)
         self.assert_restored()
@@ -376,10 +461,10 @@ class SessionTest(CommandTest):
     def test_no_late_follower_move_after_restore(self):
         self.env["AUDIO_PLAYBACK"] = "Paused"
         runner = self.start()
-        self.until(lambda: self.load(self.session).get("phase") == "running")
+        self.wait_for_route()
         (self.scratch / "hold-move").touch()
         state = self.load(self.fixture)
-        state["sink-inputs"].append(self.stream(28))
+        state["sink-inputs"] = [self.stream(28)]
         temp = self.fixture.with_suffix(".updated")
         temp.write_text(json.dumps(state))
         temp.replace(self.fixture)
@@ -392,19 +477,19 @@ class SessionTest(CommandTest):
         self.until(lambda: list(self.session.parent.glob("stop.*")))
         for row in self.load(self.session)["routes"]:
             self.assertEqual(row["orig_sink"], 1)
-        self.assertEqual(self.current_streams()[0]["sink"], 9)
+        self.assertEqual(self.current_streams()[0]["sink"], 1)
         (self.scratch / "release-move").touch()
         _, error = stop.communicate(timeout=10)
         self.assertEqual(stop.returncode, 0, error)
         self.assertEqual(runner.wait(timeout=3), 0)
-        self.assertEqual(self.current_streams(), [self.stream(27), self.stream(28)])
+        self.assertEqual(self.current_streams(), [self.stream(28)])
         log = (self.scratch / "pactl.log").read_text().splitlines()
         self.assertLess(log.index("move-sink-input 28 rec"), log.index("move-sink-input 28 1"))
 
     def test_failed_restore_is_reported_and_can_be_retried(self):
         self.env["AUDIO_PLAYBACK"] = "Paused"
         runner = self.start()
-        self.until(lambda: self.load(self.session).get("phase") == "running")
+        self.wait_for_route()
         failure = self.scratch / "fail-restore"
         failure.touch()
         result = self.stop()
@@ -421,7 +506,7 @@ class SessionTest(CommandTest):
     def test_volume_failure_is_retried_after_the_sink_was_restored(self):
         self.env["AUDIO_PLAYBACK"] = "Paused"
         runner = self.start()
-        self.until(lambda: self.load(self.session).get("phase") == "running")
+        self.wait_for_route()
         failure = self.scratch / "fail-volume"
         failure.touch()
         result = self.stop()
@@ -455,7 +540,7 @@ class SessionTest(CommandTest):
         self.fixture.write_text(json.dumps(self.audio_state))
         self.env["AUDIO_PLAYBACK"] = "Paused"
         runner = self.start("--listen", "--no-follow")
-        self.until(lambda: self.load(self.session).get("phase") == "running")
+        self.wait_for_route()
         replacement = self.stream(27)
         replacement["properties"]["object.serial"] = "different-stream"
         self.audio_state["sink-inputs"] = [replacement]
@@ -491,7 +576,7 @@ class SessionTest(CommandTest):
         self.session.write_text(json.dumps({
             "id": "0" * 32, "phase": "running",
             "owner": {"pid": os.getpid(), "start_time": -1}, "recorder": None,
-            "routes": [{"id": 27, "identity": [55, "27", None], "orig_sink": 1, "volume": []}],
+            "routes": [{"id": 27, "identity": [55, "27", "4242"], "orig_sink": 1, "volume": []}],
             "modules": [],
         }))
         self.env["AUDIO_PLAYBACK"] = "Paused"
@@ -509,6 +594,57 @@ class SessionTest(CommandTest):
         self.wait_for_audio()
         title = 'Fixture\t"track"\u0001'
         self.assertEqual(self.status()["recorder_state"]["title"], title)
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(runner.wait(timeout=3), 0)
+
+    def test_selected_player_controls_only_its_audio_and_signals(self):
+        self.audio_state["sink-inputs"].append(self.stream(28, pid=4343))
+        self.fixture.write_text(json.dumps(self.audio_state))
+        self.players["players"]["org.mpris.MediaPlayer2.another"] = self.player(":1.43", 4343)
+        self.update_players()
+        runner = self.start()
+        first = self.wait_for_audio()
+        self.assertEqual(self.wait_for_route()["id"], 27)
+        self.assertEqual(self.current_streams()[1], self.stream(28, pid=4343))
+        self.update_players({"sender": ":1.43", "signal": "PropertiesChanged", "late": True,
+                             "args": ["org.mpris.MediaPlayer2.Player", {"PlaybackStatus": "Paused"}, []]})
+        self.until(lambda: (self.scratch / "events-handled").exists())
+        self.assertEqual(self.load(self.recording)["FILE"], first["FILE"])
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(runner.wait(timeout=3), 0)
+
+    def test_explicit_player_waits_without_falling_back_and_can_appear_late(self):
+        runner = self.start("--player", "org.mpris.MediaPlayer2.preferred")
+        self.until(lambda: self.load(self.recording).get("STATE") == "waiting_player")
+        self.assertIsNone(self.load(self.session)["audio_route"])
+        self.assertEqual(self.current_streams(), [self.stream(27)])
+        name = "org.mpris.MediaPlayer2.preferred"
+        self.players["players"][name] = self.player(":1.43")
+        self.update_players({"sender": "org.freedesktop.DBus", "signal": "NameOwnerChanged",
+                             "args": [name, "", ":1.43"]})
+        state = self.wait_for_audio()
+        self.assertEqual((state["PLAYER_NAME"], state["PLAYER_OWNER"]), (name, ":1.43"))
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(runner.wait(timeout=3), 0)
+
+    def test_restarted_player_binds_new_owner_and_restores_old_stream(self):
+        name = "org.mpris.MediaPlayer2.fixture"
+        runner = self.start("--no-dedupe")
+        first = self.wait_for_audio()
+        state = self.load(self.fixture)
+        state["sink-inputs"].append(self.stream(28, pid=4343))
+        temp = self.fixture.with_suffix(".updated")
+        temp.write_text(json.dumps(state))
+        temp.replace(self.fixture)
+        self.players["players"][name] = self.player(":1.43", 4343)
+        self.update_players({"sender": "org.freedesktop.DBus", "signal": "NameOwnerChanged",
+                             "args": [name, ":1.42", ":1.43"]})
+        self.until(lambda: self.load(self.session).get("audio_route", None)
+                   and self.load(self.session)["audio_route"]["id"] == 28)
+        second = self.recording_data()
+        self.assertEqual(second["PLAYER_OWNER"], ":1.43")
+        self.assertNotEqual(second["FILE"], first["FILE"])
+        self.assertEqual(self.current_streams()[0], self.stream(27))
         self.assertEqual(self.stop().returncode, 0)
         self.assertEqual(runner.wait(timeout=3), 0)
 

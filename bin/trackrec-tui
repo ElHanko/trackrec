@@ -321,7 +321,8 @@ class TrackrecTUI(App):
             return
 
         player = self.config.get("TRACKREC_PLAYER", "spotify")
-        cmd = [str(TRACKREC_RUN), player]
+        pattern = player.removeprefix("org.mpris.MediaPlayer2.").split(".", 1)[0]
+        cmd = [str(TRACKREC_RUN), pattern, "--player", player]
         self.log_line(f"$ {' '.join(cmd)}")
 
         proc = await asyncio.create_subprocess_exec(

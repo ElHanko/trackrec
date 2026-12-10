@@ -13,8 +13,17 @@ from dbus.mainloop.glib import DBusGMainLoop
 import dbus
 from gi.repository import GLib
 from trackrec_runtime import (
-    checked_output, inherited_lock, process_identity, start_child, state_directory, write_json,
+    checked_output, inherited_lock, process_identity, read_json, start_child, state_directory,
+    write_json,
 )
+
+
+MPRIS_PREFIX = "org.mpris.MediaPlayer2."
+MPRIS_PATH = "/org/mpris/MediaPlayer2"
+PLAYER = "org.mpris.MediaPlayer2.Player"
+PROPERTIES = "org.freedesktop.DBus.Properties"
+DBUS = "org.freedesktop.DBus"
+DBUS_PATH = "/org/freedesktop/DBus"
 
 
 def sanitize(s: str) -> str:
@@ -22,18 +31,6 @@ def sanitize(s: str) -> str:
     s = re.sub(r"[\/\\\:\*\?\"\<\>\|]+", "_", s)
     s = re.sub(r"\s+", " ", s).strip()
     return s[:180] if s else "unknown"
-
-
-def pick_mpris_player(bus, preferred: str | None):
-    names = [n for n in bus.list_names() if n.startswith("org.mpris.MediaPlayer2.")]
-    if not names:
-        return None
-    if preferred:
-        if not preferred.startswith("org.mpris.MediaPlayer2."):
-            preferred = "org.mpris.MediaPlayer2." + preferred
-        if preferred in names:
-            return preferred
-    return sorted(names)[0]
 
 
 def to_int_str(v) -> str:
@@ -63,7 +60,6 @@ class Recorder:
     ):
         self.out_dir = out_dir
         self.source = source
-        self.preferred_player = preferred_player
         self.comp_level = comp_level
         self.min_seconds = min_seconds
         self.dedupe = dedupe
@@ -76,9 +72,13 @@ class Recorder:
         self.autoskip_track_id = None
 
         self.bus = dbus.SessionBus()
-        self.player_name = None
+        self.player_name = MPRIS_PREFIX + preferred_player.removeprefix(MPRIS_PREFIX)
+        self.owner = ""
         self.props = None
         self.player = None
+        self.player_signals = []
+        self.next_player_check = 0.0
+        self.audio_route = None
 
         self.proc = None
         self.current_path = None
@@ -100,7 +100,7 @@ class Recorder:
         self.status_file = state_directory() / "recorder.status"
         self.status = {"SESSION_ID": os.environ.get("TRACKREC_SESSION_ID", "")}
         self._write_status(
-            STATE="idle",
+            STATE="waiting_player", PLAYER_NAME=self.player_name, PLAYER_OWNER="", PLAYER_PID=0,
             AUTOSKIP=("1" if self.autoskip else "0"),
             AUTOSKIP_DELAY=str(self.autoskip_delay),
             AUTOSKIP_PENDING="0",
@@ -134,31 +134,83 @@ class Recorder:
         except Exception as e:
             print(f"Warning: could not write index file '{self.index_file}': {e}")
 
-    def connect_player(self):
-        self.player_name = pick_mpris_player(self.bus, self.preferred_player)
-        if not self.player_name:
-            print("No MPRIS player found.")
-            return False
-
-        obj = self.bus.get_object(self.player_name, "/org/mpris/MediaPlayer2")
-        self.props = dbus.Interface(obj, "org.freedesktop.DBus.Properties")
-        self.player = dbus.Interface(obj, "org.mpris.MediaPlayer2.Player")
-
+    def watch_player(self):
         self.bus.add_signal_receiver(
-            self.on_properties_changed,
-            signal_name="PropertiesChanged",
-            dbus_interface="org.freedesktop.DBus.Properties",
-            path="/org/mpris/MediaPlayer2",
+            self.on_owner_changed, signal_name="NameOwnerChanged", dbus_interface=DBUS,
+            bus_name=DBUS, path=DBUS_PATH, arg0=self.player_name,
         )
 
-        print(f"Using MPRIS player: {self.player_name}")
-        return True
+    def connect_player(self):
+        self.next_player_check = time.monotonic() + 1
+        try:
+            owner = str(self.bus.call_blocking(
+                DBUS, DBUS_PATH, DBUS, "GetNameOwner", "s", (self.player_name,), timeout=0.5,
+            ))
+            pid = int(self.bus.call_blocking(
+                DBUS, DBUS_PATH, DBUS, "GetConnectionUnixProcessID", "s", (owner,), timeout=0.5,
+            ))
+            obj = self.bus.get_object(owner, MPRIS_PATH, introspect=False)
+        except dbus.DBusException as exc:
+            if exc.get_dbus_name() not in (f"{DBUS}.Error.NameHasNoOwner", f"{DBUS}.Error.ServiceUnknown",
+                                           f"{DBUS}.Error.NoReply"):
+                raise
+            return
+
+        self.owner = owner
+        self.props = dbus.Interface(obj, PROPERTIES)
+        self.player = dbus.Interface(obj, PLAYER)
+        self.player_signals.append(self.bus.add_signal_receiver(
+            self.on_properties_changed, signal_name="PropertiesChanged", dbus_interface=PROPERTIES,
+            bus_name=owner, path=MPRIS_PATH, sender_keyword="sender",
+        ))
+        self._write_status(STATE="waiting_audio", PLAYER_OWNER=owner, PLAYER_PID=pid)
+        print(f"Using MPRIS player: {self.player_name} ({owner}, PID {pid})")
+
+    def disconnect_player(self):
+        self._finalize()
+        self._clear_autoskip()
+        for match in self.player_signals:
+            match.remove()
+        self.player_signals.clear()
+        self.owner, self.props, self.player = "", None, None
+        self.playback_status, self.pending, self.audio_route = None, {}, None
+        self._write_status(STATE="waiting_player", PLAYER_OWNER="", PLAYER_PID=0,
+                           ARTIST="", TITLE="", SPOTIFY_URL="", AUTOSKIP_PENDING="0")
+
+    def on_owner_changed(self, name, old, new):
+        if self.stopping or self.failed or name != self.player_name or old == new:
+            return
+        if self.owner and self.owner == old:
+            self.disconnect_player()
+        self.next_player_check = 0
+
+    def check_player(self):
+        if not self.owner and time.monotonic() >= self.next_player_check:
+            self.connect_player()
+        if not self.owner:
+            return
+        session = read_json(state_directory() / "session.json", {})
+        route = session.get("audio_route") or {}
+        if session.get("id") != self.status["SESSION_ID"] or route.get("owner") != self.owner:
+            route = None
+        if route == self.audio_route:
+            return
+        self._finalize()
+        self.audio_route = route
+        if route and not self.failed and not self.stopping:
+            try:
+                self.prime()
+            except dbus.DBusException:
+                self.disconnect_player()
+        elif not self.failed:
+            self._clear_autoskip()
+            self._write_status(STATE="waiting_audio", AUTOSKIP_PENDING="0")
 
     def get_playback_status(self):
-        return str(self.props.Get("org.mpris.MediaPlayer2.Player", "PlaybackStatus"))
+        return str(self.props.Get(PLAYER, "PlaybackStatus", timeout=0.5))
 
     def get_metadata(self):
-        md = self.props.Get("org.mpris.MediaPlayer2.Player", "Metadata")
+        md = self.props.Get(PLAYER, "Metadata", timeout=0.5)
 
         artists = md.get("xesam:artist") or []
         artist = str(artists[0]) if artists else ""
@@ -191,7 +243,7 @@ class Recorder:
         self.autoskip_track_id = None
 
     def _autoskip_next(self):
-        if self.stopping:
+        if self.stopping or not self.audio_route:
             return False
         artist = self.pending.get("artist", "").strip() if isinstance(self.pending, dict) else ""
         title = self.pending.get("title", "").strip() if isinstance(self.pending, dict) else ""
@@ -463,7 +515,8 @@ class Recorder:
         )
 
     def _ensure_started(self):
-        if self.failed or self.stopping or self.playback_status != "Playing" or self.proc:
+        if (self.failed or self.stopping or not self.audio_route
+                or self.playback_status != "Playing" or self.proc):
             return
 
         md = self.pending
@@ -474,8 +527,9 @@ class Recorder:
         if md.get("title"):
             self._start(md)
 
-    def on_properties_changed(self, interface, changed, invalidated):
-        if interface != "org.mpris.MediaPlayer2.Player" or self.failed or self.stopping:
+    def on_properties_changed(self, interface, changed, invalidated, sender=None):
+        if (not self.owner or sender != self.owner or interface != PLAYER or not self.audio_route
+                or self.failed or self.stopping):
             return
 
         if "PlaybackStatus" in changed:
@@ -525,7 +579,7 @@ def main():
     )
     ap.add_argument("--out", default="./recordings", help="Output directory")
     ap.add_argument("--source", required=True, help="Pulse/PipeWire source, e.g. rec.monitor")
-    ap.add_argument("--player", default=None, help="Preferred MPRIS player (e.g. spotify)")
+    ap.add_argument("--player", required=True, help="Exact MPRIS player (e.g. spotify)")
     ap.add_argument("--comp", type=int, default=5, choices=range(0, 9), help="FLAC compression level 0..8")
     ap.add_argument("--format", default="flac", choices=("flac", "mp3"), help="Output format")
     ap.add_argument("--mp3-bitrate", default="320k", help="MP3 bitrate, e.g. 192k, 256k, 320k")
@@ -572,6 +626,8 @@ def main():
     def check_runtime():
         if not stopping and not r.failed:
             r.check_encoder()
+            if not r.failed:
+                r.check_player()
         if stopping or r.failed:
             loop.quit()
             return False
@@ -579,11 +635,10 @@ def main():
 
     try:
         if not stopping and not r.failed:
-            if not r.connect_player():
-                return 2
-            r.prime()
+            r.watch_player()
+            r.check_player()
         if not stopping and not r.failed:
-            GLib.timeout_add(200, check_runtime)
+            GLib.timeout_add(100, check_runtime)
             loop.run()
     finally:
         r.shutdown()

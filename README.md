@@ -63,6 +63,16 @@ An external terminal can use `trackrec stop` for the same shutdown. TrackRec
 uses one session per user runtime directory. Recording needs `pactl` with JSON
 support, FFmpeg and ffprobe alongside Python, D-Bus and PyGObject.
 
+`trackrec run <audio-pattern> --player <mpris-name>` selects the audio stream
+and the MPRIS name separately. The configured `TRACKREC_PLAYER` or the audio
+pattern is the default MPRIS name. A short name such as `spotify` denotes
+`org.mpris.MediaPlayer2.spotify`. When the name is absent, the session waits
+for it. The stream must match both the pattern and the D-Bus owner's process
+ID reported by the audio server. Check both selections if a sandboxed player
+or a separate playback process prevents that match. An ambiguous source or an
+unrelated stream on `rec` prevents capture. `--no-follow` keeps the first
+associated stream for the current player owner.
+
 The session stops following audio streams before restoring their destinations
 and channel volumes. A failed restoration remains in the session journal.
 Run `trackrec stop` again to retry it. A new recording can start after recovery

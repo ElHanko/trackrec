@@ -25,6 +25,7 @@ RECORDING_FIELDS = (
     "state", "artist", "title", "file", "started_at", "spotify_url",
     "last_result", "last_duration", "last_file", "last_spotify_url",
     "autoskip", "autoskip_delay", "autoskip_pending", "encoder_state", "encoder_exit_code",
+    "player_name", "player_owner", "player_pid",
 )
 
 
@@ -47,6 +48,8 @@ class Routing:
         self.session = session
         self.lock_fd = lock_fd
         self.deadline = None
+        self.player_owner = ""
+        self.last_route = None
 
     def save(self):
         write_json(self.path, self.session)
@@ -90,42 +93,85 @@ class Routing:
         self.load_module("module-loopback", "source=rec.monitor", f"sink={sink}",
                          "latency_msec=10", f"sink_input_properties={self.module_tag}")
 
-    def matching_streams(self, pattern, force_volume, stopping):
-        streams = self.list("sink-inputs")
+    def set_audio_route(self, route, state):
+        if (self.session.get("audio_route"), self.session.get("routing_state")) != (route, state):
+            self.session.update(audio_route=route, routing_state=state)
+            self.save()
+        if route:
+            self.last_route = route
+
+    def matching_streams(self, pattern, force_volume, follow, recording, stopping):
+        owner = recording.get("PLAYER_OWNER", "")
+        pid = recording.get("PLAYER_PID", 0)
+        active = bool(recording.get("FILE"))
+        if owner != self.player_owner:
+            self.set_audio_route(None, "waiting_audio" if owner else "waiting_player")
+            if active:
+                return
+            self.restore_routes()
+            self.player_owner, self.last_route = owner, None
+        if not owner or not pid or stopping():
+            return
+
         rec = next((sink["index"] for sink in self.list("sinks") if sink["name"] == "rec"), None)
         if rec is None:
             raise RuntimeError("Recording sink rec disappeared")
+        streams = self.list("sink-inputs")
+        on_rec = [stream for stream in streams if stream["sink"] == rec]
+        candidates = []
         for stream in streams:
-            if stopping():
-                return
             properties = stream.get("properties", {})
+            if str(properties.get("application.process.id")) != str(pid):
+                continue
             text = "\n".join(properties.get(key, "") for key in
                              ("application.name", "application.process.binary", "media.name"))
-            if stream["sink"] == rec or pattern not in text.casefold():
-                continue
-            identity = stream_identity(stream)
-            sid = stream["index"]
-            if any(row["id"] == sid and row["identity"] == identity for row in self.session["routes"]):
-                continue
-            volume = original_volume(stream) if force_volume else []
-            self.session["routes"].append({
-                "id": sid, "identity": identity, "orig_sink": stream["sink"], "volume": volume,
-            })
-            self.save()
-            try:
-                self.pactl("move-sink-input", sid, "rec")
-                if volume and not stopping():
-                    self.pactl("set-sink-input-volume", sid, "100%")
-            except (ChildStillRunning, CommandTimedOut):
-                raise
-            except RuntimeError:
-                if any(row["index"] == sid and stream_identity(row) == identity
-                       for row in self.list("sink-inputs")):
-                    raise
+            if pattern in text.casefold():
+                candidates.append(stream)
 
-    def restore(self):
-        deadline = time.monotonic() + 10
-        self.deadline = min(self.deadline, deadline) if self.deadline is not None else deadline
+        if len(on_rec) == 1 and on_rec[0] in candidates:
+            selected = on_rec[0]
+        elif not on_rec and len(candidates) == 1:
+            selected = candidates[0]
+        else:
+            self.set_audio_route(None, "ambiguous" if on_rec or len(candidates) > 1 else "waiting_audio")
+            return
+
+        route = {"owner": owner, "id": selected["index"], "identity": stream_identity(selected)}
+        if (active and (route != self.session.get("audio_route") or selected["sink"] != rec)
+                or not follow and self.last_route and route != self.last_route):
+            self.set_audio_route(None, "waiting_audio")
+            return
+        if selected["sink"] != rec and not self.move_stream(selected, rec, force_volume, stopping):
+            self.set_audio_route(None, "waiting_audio")
+            return
+        if not stopping():
+            self.set_audio_route(route, "ready")
+
+    def move_stream(self, stream, rec, force_volume, stopping):
+        sid, identity = stream["index"], stream_identity(stream)
+        if stopping() or any(row["id"] == sid and row["identity"] == identity
+                             for row in self.session["routes"]):
+            return False
+        volume = original_volume(stream) if force_volume else []
+        self.session["routes"].append({
+            "id": sid, "identity": identity, "orig_sink": stream["sink"], "volume": volume,
+        })
+        self.save()
+        try:
+            self.pactl("move-sink-input", sid, "rec")
+            if volume and not stopping():
+                self.pactl("set-sink-input-volume", sid, "100%")
+        except (ChildStillRunning, CommandTimedOut):
+            raise
+        except RuntimeError:
+            if any(row["index"] == sid and stream_identity(row) == identity
+                   for row in self.list("sink-inputs")):
+                raise
+            return False
+        on_rec = [row for row in self.list("sink-inputs") if row["sink"] == rec]
+        return len(on_rec) == 1 and on_rec[0]["index"] == sid and stream_identity(on_rec[0]) == identity
+
+    def restore_routes(self):
         if self.session["routes"]:
             streams = {stream["index"]: stream for stream in self.list("sink-inputs")}
             sinks = {sink["index"]: sink["name"] for sink in self.list("sinks")}
@@ -147,6 +193,11 @@ class Routing:
                             raise
                 self.session["routes"].remove(record)
                 self.save()
+
+    def restore(self):
+        deadline = time.monotonic() + 10
+        self.deadline = min(self.deadline, deadline) if self.deadline is not None else deadline
+        self.restore_routes()
         for name in reversed(self.session["modules"][:]):
             for module in self.list("modules"):
                 if module["name"] == name and self.module_tag in (module.get("argument") or ""):
@@ -187,7 +238,8 @@ def is_monitor(module):
 
 def new_session():
     return {"id": uuid.uuid4().hex, "owner": process_identity(os.getpid()),
-            "recorder": None, "phase": "starting", "routes": [], "modules": []}
+            "recorder": None, "phase": "starting", "routes": [], "modules": [],
+            "audio_route": None, "routing_state": "waiting_player"}
 
 
 def session_path():
@@ -254,6 +306,7 @@ def finish(routing, error="", *, blocked=False):
         cleanup_error = str(exc)
     session["phase"] = "cleanup_failed" if cleanup_error else "failed" if error else "stopped"
     session["error"] = "; ".join(filter(None, (error, cleanup_error)))
+    session.update(audio_route=None, routing_state="idle")
     routing.save()
     stop_request(session).unlink(missing_ok=True)
     if cleanup_error:
@@ -320,8 +373,6 @@ def run(args):
             if not stop_pending():
                 routing.prepare(args.listen)
             if not stop_pending():
-                routing.matching_streams(args.pattern.casefold(), args.force_volume, stop_pending)
-            if not stop_pending():
                 command = [sys.executable, "-B", str(SCRIPT_DIR / "trackrec-recorder.py"), *args.recorder]
                 proc = start_child(
                     command, start_new_session=True, pass_fds=(lock.fileno(),),
@@ -331,12 +382,19 @@ def run(args):
                 )
                 session.update(phase="running", recorder=process_identity(proc.pid))
                 routing.save()
-                next_follow = time.monotonic() + args.interval
+                next_follow = 0
+                previous_binding = None
                 while not stop_pending() and not child_exited(proc):
                     now = time.monotonic()
-                    if args.follow and now >= next_follow:
-                        routing.matching_streams(args.pattern.casefold(), args.force_volume, stop_pending)
+                    recording = read_json(state_directory() / "recorder.status", {})
+                    if recording.get("SESSION_ID") != session["id"]:
+                        recording = {}
+                    binding = (recording.get("PLAYER_OWNER"), bool(recording.get("FILE")))
+                    if binding != previous_binding or now >= next_follow:
+                        routing.matching_streams(args.pattern.casefold(), args.force_volume,
+                                                 args.follow, recording, stop_pending)
                         next_follow = time.monotonic() + args.interval
+                        previous_binding = binding
                     time.sleep(0.05)
         except (OSError, RuntimeError, ValueError) as exc:
             error = str(exc)
@@ -429,6 +487,7 @@ def snapshot():
         "moved_streams_map_present": int(bool(routes)),
         "moved_streams": [{key: row[key] for key in ("id", "orig_sink")} for row in routes],
         "session_phase": phase, "session_error": session.get("error", ""), "audio_error": audio_error,
+        "routing_state": session.get("routing_state", "idle"),
         "recorder_state": {key: recording.get(key.upper(), "") for key in RECORDING_FIELDS},
     }
 
