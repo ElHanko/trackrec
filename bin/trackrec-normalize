@@ -15,14 +15,14 @@ Examples:
   trackrec-normalize
   trackrec-normalize --write
   trackrec-normalize ~/recordings --write
-  trackrec-normalize "~/recordings/Artist - Track.flac" --write --replace
+  trackrec-normalize "$HOME/recordings/Artist - Track.flac" --write --replace
   trackrec-normalize ~/recordings --write --preset dj
   trackrec-normalize ~/recordings --write --preset streaming
   trackrec-normalize ~/recordings --write --target-i -8 --target-tp -1.0 --target-lra 6
 
 Options:
   --write              actually run ffmpeg (default: dry-run)
-  --replace            replace original file after successful normalize
+  --replace            replace a regular input after validating the result
   --suffix <name>      suffix for non-replace output files (default: normalized)
   --preset <name>      loudnorm preset: dj, streaming, safe (default: dj)
   --target-i <lufs>    loudnorm integrated loudness target
@@ -33,6 +33,8 @@ Options:
 Notes:
   - Presets set sensible defaults for loudnorm.
   - Manual target flags override preset values.
+  - Writing requires a single audio stream and preserves its sample rate.
+  - Copy mode refuses an existing output. Replace mode refuses symlinks.
 USAGE
 }
 
@@ -83,12 +85,6 @@ apply_preset() {
   esac
 }
 
-need_cmd ffmpeg
-need_cmd find
-need_cmd mktemp
-need_cmd mv
-need_cmd rm
-
 WRITE=0
 REPLACE=0
 SUFFIX="normalized"
@@ -116,7 +112,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --suffix)
       SUFFIX="${2:-}"
-      [[ -n "$SUFFIX" ]] || { echo "ERROR: --suffix requires a value" >&2; exit 2; }
+      [[ -n "$SUFFIX" && "$SUFFIX" != */* ]] || {
+        echo "ERROR: --suffix requires a filename suffix without slashes" >&2
+        exit 2
+      }
       shift 2
       ;;
     --preset)
@@ -152,6 +151,20 @@ done
 
 apply_preset
 
+need_cmd find
+need_cmd sort
+if [[ "$WRITE" -eq 1 ]]; then
+  for cmd in ffmpeg ffprobe mktemp mv rm; do
+    need_cmd "$cmd"
+  done
+  if [[ "$REPLACE" -eq 1 ]]; then
+    need_cmd cp
+    need_cmd stat
+  else
+    need_cmd chmod
+  fi
+fi
+
 load_trackrec_conf
 
 default_outdir="${TRACKREC_OUTDIR:-}"
@@ -174,45 +187,54 @@ if [[ ${#paths[@]} -eq 0 ]]; then
 fi
 
 files=()
-
-add_file() {
-  local f="$1"
-  [[ -f "$f" ]] || return 0
-  case "${f,,}" in
-    *.flac|*.mp3|*.ogg|*.opus|*.m4a) files+=("$f") ;;
-  esac
-}
+fail=0
 
 for p in "${paths[@]}"; do
+  [[ "$p" == /* ]] || p="$PWD/$p"
   if [[ -d "$p" ]]; then
-    while IFS= read -r -d '' f; do
-      add_file "$f"
-    done < <(find "$p" -type f \( -iname '*.flac' -o -iname '*.mp3' -o -iname '*.ogg' -o -iname '*.opus' -o -iname '*.m4a' \) -print0 | sort -z)
+    exec {scan_fd}< <(find "$p" -type f \( -iname '*.flac' -o -iname '*.mp3' -o -iname '*.ogg' -o -iname '*.opus' -o -iname '*.m4a' \) -print0 | sort -z)
+    scan_pid="$!"
+    while IFS= read -r -d '' -u "$scan_fd" f; do
+      files+=("$f")
+    done
+    exec {scan_fd}<&-
+    if ! wait "$scan_pid"; then
+      echo "ERROR: could not scan all audio files in: $p" >&2
+      fail=$((fail + 1))
+    fi
+  elif [[ -f "$p" ]]; then
+    case "${p,,}" in
+      *.flac|*.mp3|*.ogg|*.opus|*.m4a) files+=("$p") ;;
+    esac
   else
-    add_file "$p"
+    echo "ERROR: input does not exist or is not a regular file: $p" >&2
+    fail=$((fail + 1))
   fi
 done
 
-if [[ ${#files[@]} -eq 0 ]]; then
+if [[ ${#files[@]} -eq 0 && "$fail" -eq 0 ]]; then
   echo "No supported audio files found in: ${paths[*]}" >&2
   exit 2
 fi
 
-normalize_one() {
+normalize_one() (
   local in="$1"
-  local dir base ext stem out tmp
+  local dir base ext stem out muxer input_rate probe original before_replace
+  local filter="loudnorm=I=${TARGET_I}:TP=${TARGET_TP}:LRA=${TARGET_LRA}"
+  local tmp=""
 
-  dir="$(dirname "$in")"
-  base="$(basename "$in")"
+  dir="${in%/*}"
+  dir="${dir:-/}"
+  base="${in##*/}"
   ext="${base##*.}"
   stem="${base%.*}"
+  muxer="${ext,,}"
+  [[ "$muxer" != m4a ]] || muxer=ipod
 
   if [[ "$REPLACE" -eq 1 ]]; then
-    tmp="$(mktemp --tmpdir="$dir" ".trackrec-normalize-${stem}.XXXXXX.${ext}")"
     out="$in"
   else
     out="$dir/${stem}.${SUFFIX}.${ext}"
-    tmp="$out"
   fi
 
   echo
@@ -220,28 +242,86 @@ normalize_one() {
   echo "Output: $out"
   echo "Mode  : $([[ "$REPLACE" -eq 1 ]] && echo replace || echo copy)"
   echo "Preset: $PRESET"
-  echo "Filter: loudnorm=I=${TARGET_I}:TP=${TARGET_TP}:LRA=${TARGET_LRA}"
+  echo "Filter: $filter"
 
   if [[ "$WRITE" -ne 1 ]]; then
     echo "Dry-run only. Use --write to actually normalize."
     return 0
   fi
 
-  ffmpeg -hide_banner -loglevel error -y \
-    -i "$in" \
-    -map_metadata 0 \
-    -af "loudnorm=I=${TARGET_I}:TP=${TARGET_TP}:LRA=${TARGET_LRA}" \
-    "$tmp"
-
   if [[ "$REPLACE" -eq 1 ]]; then
-    mv -f "$tmp" "$out"
+    if [[ -L "$in" || ! -f "$in" ]]; then
+      echo "ERROR: --replace requires a regular input that is not a symlink: $in" >&2
+      return 1
+    fi
+    original="$(stat -c '%d:%i:%s:%y:%z' -- "$in")" || return 1
+  elif [[ -e "$out" || -L "$out" ]]; then
+    echo "ERROR: output already exists: $out" >&2
+    return 1
   fi
 
+  if ! input_rate="$(ffprobe -v error -select_streams a -show_entries stream=sample_rate \
+      -of default=noprint_wrappers=1:nokey=1 -i "$in")" ||
+     [[ ! "$input_rate" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: could not determine the sample rate of a single audio stream: $in" >&2
+    return 1
+  fi
+
+  trap 'if [[ -n "$tmp" ]]; then rm -f -- "$tmp" || exit 1; fi' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if ! tmp="$(mktemp --tmpdir="$dir" ".trackrec-normalize.XXXXXXXX")"; then
+    echo "ERROR: could not create a temporary output in: $dir" >&2
+    return 1
+  fi
+
+  # loudnorm can emit a large frame for short inputs after oversampling.
+  # Restore the input rate and limit frame size without padding the last frame.
+  if ! ffmpeg -nostdin -hide_banner -loglevel error -xerror -y \
+      -i "$in" -map_metadata 0 \
+      -af "$filter,aresample=$input_rate,asetnsamples=n=4096:p=0" -f "$muxer" "$tmp"; then
+    echo "ERROR: FFmpeg failed: $in" >&2
+    return 1
+  fi
+  if [[ ! -s "$tmp" ]] ||
+     ! probe="$(ffprobe -v error -select_streams a -count_packets \
+       -show_entries stream=sample_rate,nb_read_packets -of csv=p=0 -i "$tmp")" ||
+     [[ ! "$probe" =~ ^${input_rate},[1-9][0-9]*$ ]]; then
+    echo "ERROR: output validation failed: $out" >&2
+    return 1
+  fi
+
+  if [[ "$REPLACE" -eq 1 ]]; then
+    if ! cp --attributes-only --preserve=mode,ownership -- "$in" "$tmp"; then
+      echo "ERROR: could not preserve input permissions: $in" >&2
+      return 1
+    fi
+    if [[ -L "$in" ]] || ! before_replace="$(stat -c '%d:%i:%s:%y:%z' -- "$in")" ||
+       [[ "$before_replace" != "$original" ]]; then
+      echo "ERROR: input changed during normalization: $in" >&2
+      return 1
+    fi
+    if ! mv -fT -- "$tmp" "$out"; then
+      echo "ERROR: could not replace input: $out" >&2
+      return 1
+    fi
+  else
+    if ! chmod '=rw' -- "$tmp"; then
+      echo "ERROR: could not set output permissions: $out" >&2
+      return 1
+    fi
+    # Older GNU mv returns success on --no-clobber skips.
+    if ! mv -nT -- "$tmp" "$out" || [[ -e "$tmp" ]]; then
+      echo "ERROR: could not publish output without overwriting: $out" >&2
+      return 1
+    fi
+  fi
+
+  tmp=""
   echo "Done."
-}
+)
 
 ok=0
-fail=0
 
 for f in "${files[@]}"; do
   if normalize_one "$f"; then
@@ -255,4 +335,4 @@ done
 echo
 echo "Done: ok=$ok fail=$fail"
 
-exit $([[ "$fail" -eq 0 ]] && echo 0 || echo 1)
+[[ "$fail" -eq 0 ]]
