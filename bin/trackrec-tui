@@ -151,10 +151,7 @@ class TrackrecTUI(App):
             value = self.config.get(key, "")
             lines.append(f'{key}="{value}"')
 
-        hidden_keys = {"TRACKREC_TUI_ENABLE_ENRICH"}
         for key in sorted(self.config.keys()):
-            if key in hidden_keys:
-                continue
             if key not in self.config_keys:
                 value = self.config.get(key, "")
                 lines.append(f'{key}="{value}"')
