@@ -59,9 +59,9 @@ done
 INPUT="${INPUT_DIR:-$BASE/input}"
 OUTPUT="${OUTPUT_DIR:-$BASE/output}"
 
-mkdir -p "$INPUT" "$OUTPUT"
-INPUT="$(realpath "$INPUT")"
-OUTPUT="$(realpath "$OUTPUT")"
+mkdir -p -- "$INPUT" "$OUTPUT" || exit 1
+INPUT="$(realpath -- "$INPUT")" || exit 1
+OUTPUT="$(realpath -- "$OUTPUT")" || exit 1
 
 if [[ -n "$INPUT_DIR" ]]; then
   WORK="$INPUT/.stem-work"
@@ -69,8 +69,8 @@ else
   WORK="$BASE/work"
 fi
 
-WORK="$(realpath -m "$WORK")"
-MODEL_CACHE="$(realpath -m "${MODEL_CACHE:-$BASE/models}")"
+WORK="$(realpath -m -- "$WORK")" || exit 1
+MODEL_CACHE="$(realpath -m -- "${MODEL_CACHE:-$BASE/models}")" || exit 1
 
 # ==========================
 #  Optionen (Env)
@@ -124,7 +124,7 @@ docker_image_exists() {
 # ==========================
 #  Ordner
 # ==========================
-mkdir -p "$INPUT" "$WORK" "$OUTPUT" "$MODEL_CACHE"
+mkdir -p -- "$WORK" "$MODEL_CACHE" || exit 1
 
 echo "=== STEM TOOL CLEAN ===" | tee -a "$RUN_LOG"
 
@@ -143,23 +143,6 @@ if [[ ${#files[@]} -eq 0 ]]; then
   warn "Keine Input-Dateien gefunden."
   exit 0
 fi
-
-# ==========================
-#  WAV -> FLAC
-# ==========================
-convert_wav_to_flac() {
-  local src="$1"
-  local title="$2"
-  local dst="$OUTPUT/$title.flac"
-
-  command -v ffmpeg >/dev/null || {
-    error "ffmpeg fehlt"
-    return 1
-  }
-
-  ffmpeg -hide_banner -loglevel error -y \
-    -i "$src" -map 0:a:0 -c:a flac "$dst"
-}
 
 # ==========================
 #  Docker Images bauen
@@ -358,7 +341,6 @@ detect_gpu_profile() {
 }
 
 need_cmd docker
-need_cmd realpath
 
 if [[ "$GPU_PROFILE" == "auto" ]]; then
   GPU_PROFILE="$(detect_gpu_profile)"
@@ -436,88 +418,92 @@ if [[ "$COPY_TAGS" -eq 1 ]]; then
   STEMGEN_TAG_ARGS=(--copy-id3tags-from-mastered)
 fi
 
+probe_audio_file() {
+  local file="$1"
+  shift
+  docker run --rm -v "${file%/*}:/output:ro" --entrypoint ffprobe \
+    "$STEMGEN_IMAGE" -v error "$@" "/output/${file##*/}"
+}
+
+# 1: ungültige Ausgabe. 2: ein Prüfwerkzeug hat kein Ergebnis geliefert.
 validate_stem_file() {
-  local output_file="$1"
-  local output_name
-  local probe
-  local stream_count
-  local duration
-
-  output_name="$(basename "$output_file")"
-
-  [[ -s "$output_file" ]] || return 1
-
-  probe="$(
-    docker run --rm \
-      -v "$OUTPUT:/output:ro" \
-      --entrypoint ffprobe \
-      "$STEMGEN_IMAGE" \
-      -v error \
-      -select_streams a \
-      -show_entries stream=index \
-      -of csv=p=0 \
-      "/output/$output_name" \
-      2>/dev/null
-  )" || return 1
-
-  stream_count="$(printf '%s\n' "$probe" | sed '/^[[:space:]]*$/d' | wc -l)"
-  [[ "$stream_count" -eq 5 ]] || {
-    warn "Ungültige Stem-Datei: erwartet 5 Audiospuren, gefunden: $stream_count"
-    return 1
-  }
-
-  duration="$(
-    docker run --rm \
-      -v "$OUTPUT:/output:ro" \
-      --entrypoint ffprobe \
-      "$STEMGEN_IMAGE" \
-      -v error \
-      -show_entries format=duration \
-      -of default=noprint_wrappers=1:nokey=1 \
-      "/output/$output_name" \
-      2>/dev/null
-  )" || return 1
-
-  awk -v duration="$duration" 'BEGIN { exit !(duration + 0 > 1) }' || {
-    warn "Ungültige Stem-Datei: keine plausible Laufzeit ($duration s)"
-    return 1
-  }
+  local file="$1" probe
+  [[ -f "$file" && ! -L "$file" && -s "$file" ]] || return 1
+  probe="$(probe_audio_file "$file" -select_streams a \
+    -count_packets -show_entries stream=index,nb_read_packets:format=duration \
+    -of default=noprint_wrappers=1)" || return 2
+  awk -F= '
+    $1 == "index" && $2 ~ /^[0-9]+$/ { ++tracks }
+    $1 == "nb_read_packets" && $2 ~ /^[1-9][0-9]*$/ { ++tracks_with_audio }
+    $1 == "duration" && $2 ~ /^[0-9]+([.][0-9]+)?$/ { duration = $2 }
+    END { exit !(tracks == 5 && tracks_with_audio == tracks && duration + 0 > 1) }
+  ' <<< "$probe"
 }
 
-# ==========================
-#  Verarbeitung
-# ==========================
-find_stem() {
-  local directory="$1"
-  local pattern="$2"
-
-  find "$directory" -maxdepth 1 -type f \
-    -iname "*${pattern}*.flac" \
-    -print \
-    -quit
-}
-
-for file in "${files[@]}"; do
-  name="$(basename "$file")"
-  title="${name%.*}"
-
-  stemdir="$WORK/$title"
-  out="$OUTPUT/$title.stem.mp4"
-
-  if [[ -f "$out" ]]; then
-    if validate_stem_file "$out"; then
-      echo "[SKIP] Gültige Stem-Datei existiert bereits: $out"
-      continue
-    fi
-
-    warn "Lösche ungültige vorhandene Stem-Datei: $out"
-    rm -f "$out"
+archive_wav() {
+  local src="$1" dst="$2" tmp="$3" original current probe
+  if [[ -e "$dst" || -L "$dst" ]]; then
+    error "FLAC-Ziel existiert bereits, WAV bleibt erhalten: $dst"
+    return 1
   fi
+  original="$(stat -c '%d:%i:%s:%y:%z' -- "$src")" || return 1
+  if ! ffmpeg -nostdin -hide_banner -loglevel error -xerror \
+      -i "$src" -map 0:a:0 -c:a flac -f flac "$tmp" ||
+     [[ ! -s "$tmp" ]] ||
+     ! probe="$(probe_audio_file "$tmp" -select_streams a -count_packets \
+       -show_entries stream=codec_name,nb_read_packets -of csv=p=0)" ||
+     [[ ! "$probe" =~ ^flac,[1-9][0-9]*$ ]]; then
+    error "FLAC-Konvertierung oder Prüfung fehlgeschlagen, WAV bleibt erhalten: $src"
+    return 1
+  fi
+  if ! mv -nT -- "$tmp" "$dst" || [[ -e "$tmp" ]]; then
+    error "FLAC konnte nicht ohne Überschreiben abgelegt werden, WAV bleibt erhalten: $src"
+    return 1
+  fi
+  if ! current="$(stat -c '%d:%i:%s:%y:%z' -- "$src")" || [[ "$current" != "$original" ]]; then
+    error "WAV wurde während der Konvertierung geändert und bleibt erhalten: $src"
+    return 1
+  fi
+  if ! rm -- "$src"; then
+    error "WAV konnte nach der FLAC-Konvertierung nicht entfernt werden: $src"
+    return 1
+  fi
+}
 
-  mkdir -p "$stemdir"
+process_stem() (
+  local file="$1" out="$2" previous="$3"
+  local name="${file##*/}" stemdir="" staging="" staged_file role current
 
-  # Separation
-  docker run --rm \
+  # Installed as the EXIT trap for this file.
+  # shellcheck disable=SC2329
+  cleanup() {
+    local failed=0
+    if [[ -n "$staging" ]]; then
+      rm -rf -- "$staging" || failed=1
+    fi
+    if [[ -n "$stemdir" ]]; then
+      if [[ "$KEEP_WORK" -eq 0 ]]; then
+        rm -rf -- "$stemdir" || failed=1
+      else
+        echo "[INFO] Getrennte Spuren: $stemdir"
+      fi
+    fi
+    if [[ "$failed" -ne 0 ]]; then
+      error "Temporäre Dateien konnten nicht entfernt werden: $name"
+      exit 1
+    fi
+  }
+  trap 'cleanup' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if ! stemdir="$(mktemp -d -- "$WORK/stems.XXXXXXXX")" ||
+     ! staging="$(mktemp -d -- "$OUTPUT/.trackrec-stem.XXXXXXXX")"; then
+    error "Arbeitsverzeichnis konnte nicht erstellt werden: $name"
+    return 1
+  fi
+  staged_file="$staging/${out##*/}"
+
+  if ! docker run --rm \
     --gpus all \
     -v "$INPUT:/input:ro" \
     -v "$stemdir:/output" \
@@ -527,62 +513,107 @@ for file in "${files[@]}"; do
     --output_dir /output \
     --model_file_dir /models \
     --output_format flac \
-    -m "$MODEL" \
-    || {
-      error "Separation fehlgeschlagen: $title"
-      continue
-    }
-
-  # Stems finden
-  vocals="$(find_stem "$stemdir" "vocal")"
-  drums="$(find_stem "$stemdir" "drum")"
-  bass="$(find_stem "$stemdir" "bass")"
-  other="$(find_stem "$stemdir" "other")"
-
-  if [[ -z "$vocals" || -z "$drums" || -z "$bass" || -z "$other" ]]; then
-    error "Stems fehlen: $title"
-    continue
+    --custom_output_names '{"vocals":"vocals","drums":"drums","bass":"bass","other":"other"}' \
+    -m "$MODEL"; then
+    error "Separation fehlgeschlagen: $name"
+    return 1
   fi
 
-  docker run --rm \
+  for role in vocals drums bass other; do
+    if [[ ! -f "$stemdir/$role.flac" || -L "$stemdir/$role.flac" || ! -s "$stemdir/$role.flac" ]]; then
+      error "Stem fehlt oder ist leer ($role): $name"
+      return 1
+    fi
+  done
+
+  if ! docker run --rm \
     -v "$INPUT:/input:ro" \
     -v "$stemdir:/stems:ro" \
-    -v "$OUTPUT:/output" \
+    -v "$staging:/output" \
     "$STEMGEN_IMAGE" create \
     --verbose \
     --force \
     "${STEMGEN_CODEC_ARGS[@]}" \
     "${STEMGEN_TAG_ARGS[@]}" \
     --mastered "/input/$name" \
-    --drum "/stems/$(basename "$drums")" \
-    --bass "/stems/$(basename "$bass")" \
-    --other "/stems/$(basename "$other")" \
-    --vocal "/stems/$(basename "$vocals")" \
-    "/output/$title.stem.mp4" \
-    || {
-      error "Stemgen fehlgeschlagen: $title"
-      rm -f "$out"
-      continue
-    }
-
-  if ! validate_stem_file "$out"; then
-    error "Stemgen hat keine gültige Stem-Datei erzeugt: $title"
-    rm -f "$out"
-    continue
+    --drum /stems/drums.flac \
+    --bass /stems/bass.flac \
+    --other /stems/other.flac \
+    --vocal /stems/vocals.flac \
+    "/output/${out##*/}"; then
+    error "Stemgen fehlgeschlagen: $name"
+    return 1
+  fi
+  if ! validate_stem_file "$staged_file"; then
+    error "Neue Stem-Datei konnte nicht mit 5 Audiospuren und plausibler Laufzeit bestätigt werden: $name"
+    return 1
   fi
 
-  # WAV optional löschen
+  if [[ -n "$previous" ]]; then
+    if [[ -L "$out" ]] || ! current="$(stat -c '%d:%i:%s:%y:%z' -- "$out")" ||
+       [[ "$current" != "$previous" ]]; then
+      error "Stem-Ziel wurde während der Verarbeitung geändert: $out"
+      return 1
+    fi
+    if ! mv -fT -- "$staged_file" "$out"; then
+      error "Vorhandene Stem-Datei konnte nicht ersetzt werden: $out"
+      return 1
+    fi
+  elif ! mv -nT -- "$staged_file" "$out" || [[ -e "$staged_file" ]]; then
+    error "Stem-Datei konnte nicht ohne Überschreiben abgelegt werden: $out"
+    return 1
+  fi
+
   if [[ "${file,,}" == *.wav && "$KEEP_WAV" -eq 0 ]]; then
-    if convert_wav_to_flac "$file" "$title"; then
-      rm -f "$file"
-    else
-      warn "WAV wurde wegen fehlgeschlagener FLAC-Konvertierung nicht gelöscht: $file"
+    archive_wav "$file" "$OUTPUT/${name%.*}.flac" "$staging/archive" || return 1
+  fi
+)
+
+declare -A target_counts=()
+for file in "${files[@]}"; do
+  name="${file##*/}"
+  target="${name%.*}.stem.mp4"
+  target_counts["$target"]=$((${target_counts["$target"]:-0} + 1))
+done
+
+ok=0
+skipped=0
+fail=0
+for file in "${files[@]}"; do
+  name="${file##*/}"
+  target="${name%.*}.stem.mp4"
+  out="$OUTPUT/$target"
+  previous=""
+
+  if [[ "${target_counts["$target"]}" -gt 1 ]]; then
+    error "Mehrere Eingabedateien haben dasselbe Stem-Ziel: $target ($name)"
+    fail=$((fail + 1))
+    continue
+  fi
+  if [[ -e "$out" || -L "$out" ]]; then
+    if [[ -L "$out" || ! -f "$out" ]] || ! previous="$(stat -c '%d:%i:%s:%y:%z' -- "$out")"; then
+      error "Stem-Ziel ist keine prüfbare reguläre Datei: $out"
+      fail=$((fail + 1))
+      continue
+    fi
+    if validate_stem_file "$out"; then
+      echo "[SKIP] Gültige Stem-Datei existiert bereits: $out"
+      skipped=$((skipped + 1))
+      continue
+    elif [[ "$?" -ne 1 ]]; then
+      error "Vorhandene Stem-Datei konnte nicht geprüft werden und bleibt erhalten: $out"
+      fail=$((fail + 1))
+      continue
     fi
   fi
 
-  [[ "$KEEP_WORK" -eq 0 ]] && rm -rf "$stemdir"
-
-  echo "[OK] $title"
+  if process_stem "$file" "$out" "$previous"; then
+    echo "[OK] $name"
+    ok=$((ok + 1))
+  else
+    fail=$((fail + 1))
+  fi
 done
 
-echo "[DONE]"
+echo "[DONE] ok=$ok skipped=$skipped fail=$fail"
+[[ "$fail" -eq 0 ]]
