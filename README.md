@@ -70,6 +70,7 @@ Ctrl+C
 | trackrec stop | stop |
 | trackrec status | status |
 | trackrec normalize | normalize |
+| trackrec stem | create stems |
 | trackrec enrich | metadata |
 | trackrec listen on/off | monitor |
 | trackrec uninstall | remove |
@@ -96,6 +97,34 @@ trackrec enrich recordings/ --write
 
 ```
 trackrec uninstall
+```
+
+---
+
+# Post-processing
+
+Normalization previews its plan by default. Write mode requires FFmpeg and ffprobe,
+checks the output, and preserves the sample rate of a single audio stream. Copy
+mode refuses existing targets. Replace mode preserves the input's permissions
+and ownership and refuses symlink inputs.
+
+The stem batch keeps existing results if the probe fails and reports an error.
+A result that fails a completed probe is replaced only after its replacement
+passes validation. Inputs that share a stem target are reported as collisions.
+With the default `KEEP_WAV=0`, a WAV is removed after a FLAC archive is validated
+and published. Conversion can quantize floating-point WAV samples. Set
+`KEEP_WAV=1` to keep the WAV. If archiving fails after publishing a stem, the
+WAV is retained and the batch reports failure. Subsequent stem runs skip a
+valid existing stem.
+
+# Regression tests
+
+Run the post-processing tests with Python 3, FFmpeg and ffprobe. The audio fixtures
+use FLAC, MP3 and AAC. The tests use temporary directories under `/tmp` and a Docker
+stub for the stem workflow.
+
+```sh
+python3 -B -m unittest discover -s tests -v
 ```
 
 ---
