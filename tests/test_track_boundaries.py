@@ -1,0 +1,192 @@
+import json
+from pathlib import Path
+import time
+
+from support import FFMPEG, FFPROBE
+from test_session import SessionFixture
+
+
+FIXTURE_PLAYER = "org.mpris.MediaPlayer2.fixture"
+PLAYER_INTERFACE = "org.mpris.MediaPlayer2.Player"
+
+
+class TrackBoundaryTest(SessionFixture):
+    def wait_state(self, **fields):
+        def matches():
+            state = self.load(self.recording)
+            return state if all(state.get(key) == value for key, value in fields.items()) else None
+        return self.until(matches)
+
+    def notify(self, updated, *, payload=None, invalidated=()):
+        player = self.players["players"][FIXTURE_PLAYER]
+        player["properties"].update(updated)
+        self.update_players({"sender": player["owner"], "signal": "PropertiesChanged",
+                             "args": [PLAYER_INTERFACE, updated if payload is None else payload, invalidated]})
+
+    @staticmethod
+    def metadata(number, **fields):
+        return {"mpris:trackid": f"/fixture/{number}", "xesam:title": f"Track {number}",
+                "xesam:artist": ["Fixture"], "xesam:url": f"fixture:track:{number}",
+                "mpris:length": 2_000_000, **fields}
+
+    def set_track(self, number, *, position=0, playback="Playing", announce=True):
+        state = {"PlaybackStatus": playback, "Metadata": self.metadata(number), "Position": position}
+        if announce:
+            self.notify(state)
+        else:
+            self.players["players"][FIXTURE_PLAYER]["properties"].update(state)
+            self.update_players()
+
+    def track_started(self, number):
+        return self.wait_state(STATE="recording", SPOTIFY_URL=f"fixture:track:{number}")
+
+    def prepared_capture(self):
+        audio = self.audio(self.scratch / "capture.flac")
+        self.env.update(AUDIO_ENCODER="file-on-stop", AUDIO_CAPTURE_FLAC=str(audio))
+        return audio
+
+    def index_fixture(self, source, *numbers):
+        verified = self.input / "verified.flac"
+        verified.write_bytes(source.read_bytes())
+        info = verified.stat()
+        stamp = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+        entries = [
+            "# trackrec-complete-v1 " + json.dumps({
+                "key": [f"fixture:track:{number}", 2_000_000, "Fixture", f"Track {number}"],
+                "file": verified.name, "stamp": stamp,
+            }) for number in numbers
+        ]
+        (self.input / ".spotify_index").write_text("\n".join(entries) + "\n")
+
+    def test_play_and_metadata_are_reconciled_before_start_and_late_events_are_safe(self):
+        self.set_track(1, playback="Paused", announce=False)
+        runner = self.start()
+        self.wait_state(STATE="paused")
+        self.set_track(2)
+        active = self.wait_for_audio()
+        self.assertEqual(active["SPOTIFY_URL"], "fixture:track:2")
+        self.notify({}, payload={"PlaybackStatus": "Paused", "Metadata": self.metadata(1)})
+        self.notify({}, invalidated=["PlaybackStatus", "Metadata"])
+        self.notify({"Metadata": self.metadata(2, **{"xesam:title": "Corrected title"})})
+        delivered = self.scratch / "events-handled"
+        self.until(lambda: delivered.exists() and delivered.read_text() == "4")
+        time.sleep(0.15)
+        self.assertEqual(self.load(self.recording)["FILE"], active["FILE"])
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(runner.wait(timeout=3), 0)
+        saved, = self.input.glob("*.flac")
+        self.assertEqual(saved.name, "Fixture - Track 2.flac")
+        tags = self.command(FFPROBE, "-v", "error", "-show_entries", "format_tags=title,SPOTIFY_URL",
+                            "-of", "json", saved, check=True)
+        self.assertEqual({key.lower(): value for key, value in json.loads(tags.stdout)["format"]["tags"].items()},
+                         {"title": "Track 2", "spotify_url": "fixture:track:2"})
+
+    def test_pause_resume_and_seek_keep_separate_unindexed_segments(self):
+        self.prepared_capture()
+        self.set_track(1, announce=False)
+        runner = self.start()
+        first = self.track_started(1)["FILE"]
+        self.notify({"PlaybackStatus": "Paused", "Position": 1_000_000})
+        self.wait_state(STATE="paused", LAST_END_REASON="pause", LAST_RESULT="PARTIAL")
+        self.notify({"PlaybackStatus": "Playing"})
+        second = self.track_started(1)["FILE"]
+        self.assertNotEqual(second, first)
+        self.players["players"][FIXTURE_PLAYER]["properties"]["Position"] = 1_500_000
+        self.update_players({"sender": ":1.42", "signal": "Seeked", "args": [1_500_000]})
+        third = self.wait_state(STATE="recording", LAST_END_REASON="seek", LAST_RESULT="PARTIAL")
+        self.assertNotIn(third["FILE"], (first, second))
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(runner.wait(timeout=3), 0)
+        self.wait_state(LAST_END_REASON="stop", LAST_RESULT="PARTIAL")
+        self.assertEqual(len(list(self.input.glob("*.flac"))), 3)
+        self.assertFalse((self.input / ".spotify_index").exists())
+
+    def test_play_signal_before_metadata_waits_for_the_new_track(self):
+        self.set_track(1, playback="Paused", announce=False)
+        runner = self.start()
+        self.wait_state(STATE="paused")
+        self.notify({"PlaybackStatus": "Playing"})
+        time.sleep(0.065)
+        self.notify({"Metadata": self.metadata(2)})
+        active = self.wait_for_audio()
+        self.assertEqual(active["SPOTIFY_URL"], "fixture:track:2")
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(runner.wait(timeout=3), 0)
+        self.assertNotIn("REC -> " + str(self.input / "Fixture - Track 1.flac"), self.log.read_text())
+
+    def test_mid_track_start_is_partial_even_with_matching_duration(self):
+        self.prepared_capture()
+        self.set_track(1, position=800_000, announce=False)
+        runner = self.start()
+        self.track_started(1)
+        self.set_track(2)
+        state = self.wait_state(LAST_SPOTIFY_URL="fixture:track:1", LAST_RESULT="PARTIAL")
+        self.assertEqual(state["LAST_END_REASON"], "track_change")
+        self.assert_playable(Path(state["LAST_FILE"]))
+        self.assertFalse((self.input / ".spotify_index").exists())
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(runner.wait(timeout=3), 0)
+
+    def test_complete_recording_preserves_legacy_index_and_requires_the_verified_file(self):
+        self.prepared_capture()
+        index = self.input / ".spotify_index"
+        legacy = "fixture:track:1\nfixture:track:old"
+        index.write_text(legacy)
+        self.set_track(1, announce=False)
+        runner = self.start()
+        self.track_started(1)
+        self.set_track(2)
+        saved = self.wait_state(LAST_SPOTIFY_URL="fixture:track:1", LAST_RESULT="KEEP")
+        complete = Path(saved["LAST_FILE"])
+        self.assert_playable(complete)
+        self.assertTrue(index.read_text().startswith(legacy + "\n"))
+        self.assertIn("# trackrec-complete-v1 ", index.read_text())
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(runner.wait(timeout=3), 0)
+
+        self.set_track(1, announce=False)
+        again = self.start("--autoskip", "1", "--autoskip-delay", "0")
+        self.wait_state(STATE="skipped", SPOTIFY_URL="fixture:track:1")
+        calls = self.scratch / "next-calls"
+        self.until(lambda: calls.exists() and calls.read_text().splitlines() == [":1.42"])
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(again.wait(timeout=3), 0)
+
+        complete.write_bytes(b"damaged after recording")
+        recover = self.start("--autoskip", "1", "--autoskip-delay", "0")
+        self.track_started(1)
+        self.assertEqual(calls.read_text().splitlines(), [":1.42"])
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(recover.wait(timeout=3), 0)
+        self.assertEqual(complete.read_bytes(), b"damaged after recording")
+
+    def test_old_autoskip_timer_cannot_advance_a_new_duplicate(self):
+        self.index_fixture(self.prepared_capture(), 1, 2)
+        self.set_track(1, announce=False)
+        runner = self.start("--autoskip", "1", "--autoskip-delay", "1")
+        self.wait_state(STATE="skipped", SPOTIFY_URL="fixture:track:1", AUTOSKIP_PENDING="1")
+        first_scheduled = time.monotonic()
+        time.sleep(0.55)
+        self.set_track(2)
+        self.wait_state(STATE="skipped", SPOTIFY_URL="fixture:track:2", AUTOSKIP_PENDING="1")
+        time.sleep(max(0, first_scheduled + 1.17 - time.monotonic()))
+        calls = self.scratch / "next-calls"
+        self.assertFalse(calls.exists())
+        self.until(lambda: calls.exists() and calls.read_text() == ":1.42\n")
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(runner.wait(timeout=3), 0)
+
+    def test_pause_and_stop_cancel_pending_autoskip(self):
+        self.index_fixture(self.prepared_capture(), 1)
+        self.set_track(1, announce=False)
+        runner = self.start("--autoskip", "1", "--autoskip-delay", "1")
+        self.wait_state(STATE="skipped", AUTOSKIP_PENDING="1")
+        self.notify({"PlaybackStatus": "Paused"})
+        self.wait_state(STATE="paused", AUTOSKIP_PENDING="0")
+        time.sleep(1.05)
+        self.assertFalse((self.scratch / "next-calls").exists())
+        self.notify({"PlaybackStatus": "Playing"})
+        self.wait_state(STATE="skipped", AUTOSKIP_PENDING="1")
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(runner.wait(timeout=3), 0)
+        self.assertFalse((self.scratch / "next-calls").exists())

@@ -160,32 +160,36 @@ def Interface(obj, interface):
 
 GLIB = """
 import dbus
+from itertools import count
 import time
 
-callbacks = []
+callbacks = {}
+ids = count(1)
 
-def add(delay, fn):
-    callbacks.append((time.monotonic() + delay, delay, fn))
+def add(delay, fn, *args):
+    source = next(ids)
+    callbacks[source] = (time.monotonic() + delay, delay, fn, args)
+    return source
 
 class MainLoop:
     def run(self):
         self.running = True
         while self.running:
             dbus.dispatch()
-            for entry in callbacks[:]:
-                due, delay, fn = entry
-                if time.monotonic() >= due:
-                    callbacks.remove(entry)
-                    if fn():
-                        add(delay, fn)
+            for source, (due, delay, fn, args) in list(callbacks.items()):
+                if source in callbacks and time.monotonic() >= due:
+                    if fn(*args):
+                        callbacks[source] = (time.monotonic() + delay, delay, fn, args)
+                    else:
+                        callbacks.pop(source, None)
             time.sleep(0.01)
     def quit(self):
         self.running = False
 
 class GLib:
     MainLoop = MainLoop
-    timeout_add = staticmethod(lambda delay, fn: add(delay / 1000, fn))
-    timeout_add_seconds = staticmethod(add)
+    timeout_add = staticmethod(lambda delay, fn, *args: add(delay / 1000, fn, *args))
+    source_remove = staticmethod(lambda source: callbacks.pop(source, None) is not None)
 """
 
 ENCODER = r"""#!/usr/bin/env python3
@@ -196,9 +200,9 @@ import sys
 import time
 
 mode = os.environ.get("AUDIO_ENCODER", "fixture")
-if mode == "corrupt-on-stop":
+if mode == "file-on-stop":
     sys.stdin.buffer.read()
-    Path(sys.argv[-1]).write_bytes(Path(os.environ["AUDIO_CORRUPT_FLAC"]).read_bytes())
+    Path(sys.argv[-1]).write_bytes(Path(os.environ["AUDIO_CAPTURE_FLAC"]).read_bytes())
     raise SystemExit(0)
 if mode in ("failure", "hanging", "bad-success"):
     Path(sys.argv[-1]).write_bytes(b"synthetic invalid audio")
@@ -218,7 +222,7 @@ os.execv(os.environ["REAL_FFMPEG"], ["ffmpeg", *args])
 
 
 @unittest.skipUnless(sys.platform == "linux" and FFMPEG and FFPROBE, "requires Linux and FFmpeg")
-class SessionTest(CommandTest):
+class SessionFixture(CommandTest):
     def setUp(self):
         super().setUp()
         self.trackrec = ROOT / "bin/trackrec"
@@ -343,6 +347,8 @@ class SessionTest(CommandTest):
     def assert_playable(self, file):
         self.command(FFMPEG, "-v", "error", "-xerror", "-i", file, "-f", "null", "-", check=True)
 
+
+class SessionTest(SessionFixture):
     def test_parallel_start_stop_and_restart_with_real_encoder(self):
         first = self.start("--listen")
         self.wait_for_audio()
@@ -356,10 +362,10 @@ class SessionTest(CommandTest):
         self.assertEqual(self.stop().returncode, 0)
         self.assert_restored()
         self.assertEqual(self.status()["recorder_running"], 0)
-        self.assertEqual(self.load(self.recording)["LAST_RESULT"], "KEEP")
+        self.assertEqual(self.load(self.recording)["LAST_RESULT"], "PARTIAL")
         path, = self.input.glob("*.flac")
         self.assert_playable(path)
-        self.assertEqual((self.input / ".spotify_index").read_text(), "fixture:track:1\n")
+        self.assertFalse((self.input / ".spotify_index").exists())
         again = self.start("--no-dedupe")
         self.wait_for_audio()
         self.assertEqual(self.stop().returncode, 0)
@@ -416,7 +422,7 @@ class SessionTest(CommandTest):
         data = bytearray(damaged.read_bytes())
         data[-1] ^= 0x80  # Corrupt the last frame's checksum, leaving its header intact.
         damaged.write_bytes(data)
-        self.env.update(AUDIO_ENCODER="corrupt-on-stop", AUDIO_CORRUPT_FLAC=str(damaged))
+        self.env.update(AUDIO_ENCODER="file-on-stop", AUDIO_CAPTURE_FLAC=str(damaged))
         runner = self.start()
         self.recording_data()
         self.assertNotEqual(self.stop().returncode, 0)
