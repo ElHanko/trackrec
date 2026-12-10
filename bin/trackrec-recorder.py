@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 import argparse
+import json
 import os
+from pathlib import Path
 import re
 import signal
 import subprocess
+import tempfile
 import time
 
 from dbus.mainloop.glib import DBusGMainLoop
 import dbus
 from gi.repository import GLib
+from trackrec_runtime import (
+    checked_output, inherited_lock, process_identity, start_child, state_directory, write_json,
+)
 
 
 def sanitize(s: str) -> str:
@@ -76,21 +82,23 @@ class Recorder:
 
         self.proc = None
         self.current_path = None
+        self.partial_path = None
         self.current_started_at = None
         self.current_track_id = None
         self.current_url = None
 
         self.playback_status = None
         self.pending = {}
+        self.failed = False
+        self.stopping = False
 
         self.index_file = os.path.join(self.out_dir, ".spotify_index")
         self.seen_urls = set()
         if self.dedupe:
             self._load_index()
 
-        self.state_dir = f"/run/user/{os.getuid()}/trackrec-run"
-        self.status_file = os.path.join(self.state_dir, "recorder.status")
-        os.makedirs(self.state_dir, exist_ok=True)
+        self.status_file = state_directory() / "recorder.status"
+        self.status = {"SESSION_ID": os.environ.get("TRACKREC_SESSION_ID", "")}
         self._write_status(
             STATE="idle",
             AUTOSKIP=("1" if self.autoskip else "0"),
@@ -99,26 +107,12 @@ class Recorder:
         )
 
     def _write_status(self, **fields):
+        self.status.update(fields)
         try:
-            data = {}
-
-            if os.path.exists(self.status_file):
-                with open(self.status_file, "r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.rstrip("\n")
-                        if "=" not in line:
-                            continue
-                        k, v = line.split("=", 1)
-                        data[k] = v
-
-            for k, v in fields.items():
-                data[k] = str(v)
-
-            with open(self.status_file, "w", encoding="utf-8") as f:
-                for k, v in data.items():
-                    f.write(f"{k}={v}\n")
-        except Exception:
-            pass
+            write_json(self.status_file, self.status)
+        except OSError as exc:
+            print(f"Cannot write Recorder status: {exc}")
+            self.failed = True
 
     def _load_index(self):
         try:
@@ -183,12 +177,12 @@ class Recorder:
         base = sanitize(base)
         ext = ".flac" if self.out_format == "flac" else ".mp3"
         path = os.path.join(self.out_dir, f"{base}{ext}")
-        if not os.path.exists(path):
+        if not os.path.lexists(path):
             return path
         i = 2
         while True:
             p = os.path.join(self.out_dir, f"{base} ({i}){ext}")
-            if not os.path.exists(p):
+            if not os.path.lexists(p):
                 return p
             i += 1
 
@@ -197,6 +191,8 @@ class Recorder:
         self.autoskip_track_id = None
 
     def _autoskip_next(self):
+        if self.stopping:
+            return False
         artist = self.pending.get("artist", "").strip() if isinstance(self.pending, dict) else ""
         title = self.pending.get("title", "").strip() if isinstance(self.pending, dict) else ""
 
@@ -265,40 +261,92 @@ class Recorder:
         print(f"AUTOSKIP scheduled in {delay}s")
         GLib.timeout_add_seconds(delay, self._autoskip_next)
 
+    def _valid_audio(self):
+        stdout, stderr = checked_output(
+            ["ffprobe", "-v", "error", "-err_detect", "crccheck+explode", "-select_streams", "a",
+             "-count_frames", "-show_entries", "stream=codec_name,nb_read_frames",
+             "-of", "json", "-i", self.partial_path],
+            timeout=3, pass_fds=inherited_lock(),
+        )
+        if stderr.strip():
+            raise RuntimeError(f"Audio validation failed: {stderr.strip()}")
+        streams = json.loads(stdout).get("streams", [])
+        return (len(streams) == 1
+                and streams[0].get("codec_name") == self.out_format
+                and int(streams[0].get("nb_read_frames", 0)) > 0)
+
+    def _publish(self):
+        # The temporary file is next to the destination and has no audio
+        # extension. Keep it if a concurrent writer claimed the final name.
+        checked_output(
+            ["mv", "-nT", "--", self.partial_path, self.current_path],
+            timeout=2, pass_fds=inherited_lock(),
+        )
+        if os.path.lexists(self.partial_path):
+            raise RuntimeError(f"Output already exists: {self.current_path}")
+
+    def _finish_encoder(self, proc):
+        if proc.poll() is not None:
+            proc.stdin.close()
+            return "interrupted" if proc.returncode in (255, -signal.SIGINT, -signal.SIGTERM) else "exited"
+        try:
+            proc.communicate(input=b"q", timeout=3)
+            if proc.returncode == 0:
+                return "finished"
+            return "interrupted" if proc.returncode in (255, -signal.SIGINT, -signal.SIGTERM) else "exited"
+        except (OSError, subprocess.TimeoutExpired):
+            proc.terminate()
+        try:
+            proc.communicate(timeout=1)
+            return "interrupted"
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=1)
+            return "killed"
+
     def _finalize(self):
         if not self.proc:
             return
 
+        proc = self.proc
+        self._write_status(STATE="finalizing", ENCODER_STATE="finalizing")
+        result = "ERROR"
+        termination = "error"
+        last_file = self.partial_path
+        duration = 0.0
         try:
-            self.proc.send_signal(signal.SIGINT)
-            self.proc.wait(timeout=5)
-        except Exception:
-            self.proc.kill()
+            termination = self._finish_encoder(proc)
+            duration = time.monotonic() - self.current_started_at
+            if Path(self.partial_path).stat().st_size == 0:
+                Path(self.partial_path).unlink()
+                last_file = ""
+            elif self._valid_audio():
+                if termination == "finished" and duration < self.min_seconds:
+                    Path(self.partial_path).unlink()
+                    result = "DROP"
+                    last_file = ""
+                else:
+                    self._publish()
+                    result = "KEEP" if termination == "finished" else "PARTIAL"
+                    last_file = self.current_path
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+            print(f"Recording finalization failed: {exc}")
         finally:
             self.proc = None
 
-        kept = False
-        dur = 0.0
-        if self.current_path and self.current_started_at:
-            dur = time.time() - self.current_started_at
-            if dur < self.min_seconds:
-                try:
-                    os.remove(self.current_path)
-                    print(f"DROP ({dur:.1f}s) -> {self.current_path}")
-                except FileNotFoundError:
-                    pass
-            else:
-                print(f"KEEP ({dur:.1f}s) -> {self.current_path}")
-                kept = True
-
-        if kept and self.dedupe and self.current_url:
+        print(f"{result} ({duration:.1f}s, FFmpeg {termination}, exit {proc.returncode}) -> "
+              f"{last_file or self.current_path}")
+        if result == "KEEP" and self.dedupe and self.current_url:
             self._append_index(self.current_url)
+        self.failed |= result in ("PARTIAL", "ERROR")
 
         self._write_status(
-            STATE="idle",
-            LAST_RESULT=("KEEP" if kept else "DROP"),
-            LAST_DURATION=f"{dur:.1f}",
-            LAST_FILE=self.current_path or "",
+            STATE="encoder_failed" if self.failed else "idle",
+            FILE="", STARTED_AT="", ENCODER=None,
+            ENCODER_STATE=termination, ENCODER_EXIT_CODE=str(proc.returncode),
+            LAST_RESULT=result,
+            LAST_DURATION=f"{duration:.1f}",
+            LAST_FILE=last_file or "",
             LAST_SPOTIFY_URL=self.current_url or "",
             AUTOSKIP=("1" if self.autoskip else "0"),
             AUTOSKIP_DELAY=str(self.autoskip_delay),
@@ -306,13 +354,14 @@ class Recorder:
         )
 
         self.current_path = None
+        self.partial_path = None
         self.current_started_at = None
         self.current_track_id = None
         self.current_url = None
 
     def _start(self, md):
-        os.makedirs(self.out_dir, exist_ok=True)
-
+        if self.stopping:
+            return
         url = md.get("url") or ""
 
         if self.dedupe and url and url in self.seen_urls:
@@ -343,7 +392,7 @@ class Recorder:
 
         cmd = [
             "ffmpeg",
-            "-hide_banner", "-loglevel", "error",
+            "-hide_banner", "-loglevel", "error", "-y",
             "-ar", str(self.sample_rate),
             "-f", "pulse", "-i", self.source,
         ]
@@ -375,12 +424,27 @@ class Recorder:
         if md["discnumber"]:
             cmd += ["-metadata", f"DISCNUMBER={md['discnumber']}"]
 
-        cmd.append(out_path)
+        try:
+            fd, partial = tempfile.mkstemp(prefix=".trackrec-", suffix=".part", dir=self.out_dir)
+            os.close(fd)
+            try:
+                self.proc = start_child(
+                    [*cmd, "-f", self.out_format, partial],
+                    pass_fds=inherited_lock(), stdin=subprocess.PIPE,
+                )
+            except OSError:
+                Path(partial).unlink(missing_ok=True)
+                raise
+        except OSError as exc:
+            print(f"Could not start Recorder output: {exc}")
+            self.failed = True
+            self._write_status(STATE="encoder_failed", ENCODER_STATE="start_failed")
+            return
 
         print(f"REC -> {out_path}")
-        self.proc = subprocess.Popen(cmd)
         self.current_path = out_path
-        self.current_started_at = time.time()
+        self.partial_path = partial
+        self.current_started_at = time.monotonic()
         self.current_track_id = md["trackid"]
         self.current_url = url
 
@@ -388,8 +452,10 @@ class Recorder:
             STATE="recording",
             ARTIST=md.get("artist", "").strip(),
             TITLE=md.get("title", "").strip(),
-            FILE=out_path,
-            STARTED_AT=int(self.current_started_at),
+            FILE=partial,
+            STARTED_AT=str(int(time.time())),
+            ENCODER=process_identity(self.proc.pid),
+            ENCODER_STATE="running", ENCODER_EXIT_CODE="",
             SPOTIFY_URL=url,
             AUTOSKIP=("1" if self.autoskip else "0"),
             AUTOSKIP_DELAY=str(self.autoskip_delay),
@@ -397,7 +463,7 @@ class Recorder:
         )
 
     def _ensure_started(self):
-        if self.playback_status != "Playing" or self.proc:
+        if self.failed or self.stopping or self.playback_status != "Playing" or self.proc:
             return
 
         md = self.pending
@@ -409,7 +475,7 @@ class Recorder:
             self._start(md)
 
     def on_properties_changed(self, interface, changed, invalidated):
-        if interface != "org.mpris.MediaPlayer2.Player":
+        if interface != "org.mpris.MediaPlayer2.Player" or self.failed or self.stopping:
             return
 
         if "PlaybackStatus" in changed:
@@ -434,7 +500,8 @@ class Recorder:
                 self._ensure_started()
             elif md["trackid"] and md["trackid"] != self.current_track_id:
                 self._finalize()
-                self._start(md)
+                if not self.failed:
+                    self._start(md)
 
     def prime(self):
         os.makedirs(self.out_dir, exist_ok=True)
@@ -446,6 +513,10 @@ class Recorder:
 
     def shutdown(self):
         self._finalize()
+
+    def check_encoder(self):
+        if self.proc is not None and self.proc.poll() is not None:
+            self._finalize()
 
 
 def main():
@@ -465,6 +536,22 @@ def main():
     ap.add_argument("--autoskip-delay", type=int, default=5, help="Delay in seconds before triggering autoskip")
     args = ap.parse_args()
 
+    if not os.environ.get("TRACKREC_SESSION_ID") or not inherited_lock():
+        ap.error("start the recorder with 'trackrec run'")
+
+    stopping = False
+    r = None
+
+    def request_stop(*_):
+        nonlocal stopping
+        stopping = True
+        if r is not None:
+            r.stopping = True
+
+    # Bash can start a background command with SIGINT ignored. Install both
+    # handlers explicitly and let GLib observe the request from its timer.
+    signal.signal(signal.SIGINT, request_stop)
+    signal.signal(signal.SIGTERM, request_stop)
     DBusGMainLoop(set_as_default=True)
 
     r = Recorder(
@@ -480,19 +567,28 @@ def main():
         args.autoskip,
         args.autoskip_delay,
     )
-    if not r.connect_player():
-        raise SystemExit(2)
-
-    r.prime()
-
     loop = GLib.MainLoop()
+
+    def check_runtime():
+        if not stopping and not r.failed:
+            r.check_encoder()
+        if stopping or r.failed:
+            loop.quit()
+            return False
+        return True
+
     try:
-        loop.run()
-    except KeyboardInterrupt:
-        pass
+        if not stopping and not r.failed:
+            if not r.connect_player():
+                return 2
+            r.prime()
+        if not stopping and not r.failed:
+            GLib.timeout_add(200, check_runtime)
+            loop.run()
     finally:
         r.shutdown()
+    return int(r.failed)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

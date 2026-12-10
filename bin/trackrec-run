@@ -3,13 +3,6 @@ set -euo pipefail
 
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
-PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-
-TRACKREC_SETUP="$SCRIPT_DIR/trackrec-setup"
-TRACKREC_LISTEN_ON="$SCRIPT_DIR/trackrec-listen-on"
-TRACKREC_LISTEN_OFF="$SCRIPT_DIR/trackrec-listen-off"
-RECORDER="$SCRIPT_DIR/trackrec-recorder.py"
-
 pattern="${1:-}"
 shift || true
 
@@ -95,137 +88,12 @@ if [[ "$AUTOSKIP" -eq 1 && "$DEDUPE" -ne 1 ]]; then
   echo "Warning: autoskip enabled but dedupe is OFF (no effect)" >&2
 fi
 
-# ---- Checks ----
-for cmd in pactl ffmpeg awk sed grep tr head mkdir rm kill wait sleep; do
-  command -v "$cmd" >/dev/null 2>&1 || { echo "Missing command: $cmd"; exit 3; }
+# ---- Start the session owner ----
+for cmd in pactl ffmpeg ffprobe python3; do
+  command -v "$cmd" >/dev/null 2>&1 || { echo "Missing command: $cmd" >&2; exit 3; }
 done
 
-[[ -x "$TRACKREC_SETUP" ]] || { echo "Missing: $TRACKREC_SETUP"; exit 3; }
-[[ -x "$TRACKREC_LISTEN_ON" ]] || { echo "Missing: $TRACKREC_LISTEN_ON"; exit 3; }
-[[ -x "$TRACKREC_LISTEN_OFF" ]] || { echo "Missing: $TRACKREC_LISTEN_OFF"; exit 3; }
-[[ -x "$RECORDER" ]] || { echo "Missing: $RECORDER"; exit 3; }
-
-# ---- Runtime state ----
-STATE_DIR="/run/user/$(id -u)/trackrec-run"
-MAP_FILE="$STATE_DIR/moved-streams.tsv"
-SEEN_FILE="$STATE_DIR/seen-streams.txt"
-RECORDER_PID_FILE="$STATE_DIR/recorder.pid"
-mkdir -p "$STATE_DIR"
-: > "$MAP_FILE"
-: > "$SEEN_FILE"
-
-cleanup() {
-  local default_sink=""
-  local -a volume_values
-  set +e
-
-  if [[ -n "${RECORDER_PID:-}" ]] && kill -0 "$RECORDER_PID" 2>/dev/null; then
-    kill -INT "$RECORDER_PID" >/dev/null 2>&1 || true
-    wait "$RECORDER_PID" >/dev/null 2>&1 || true
-  fi
-
-  [[ "$LISTEN" -eq 1 ]] && "$TRACKREC_LISTEN_OFF" >/dev/null 2>&1
-
-  if [[ -n "${FOLLOW_PID:-}" ]]; then
-    kill "$FOLLOW_PID" >/dev/null 2>&1 || true
-    wait "$FOLLOW_PID" >/dev/null 2>&1 || true
-  fi
-
-  if [[ -s "$MAP_FILE" ]]; then
-    while IFS=$'\t' read -r sid orig_sink orig_volume; do
-      if ! pactl move-sink-input "$sid" "$orig_sink" >/dev/null 2>&1; then
-        default_sink="$(pactl get-default-sink 2>/dev/null \
-          || pactl info 2>/dev/null | sed -n 's/^Default Sink: //p' | head -n1 \
-          || true)"
-        [[ -n "$default_sink" ]] && pactl move-sink-input "$sid" "$default_sink" >/dev/null 2>&1 || true
-      fi
-      if [[ -n "$orig_volume" ]]; then
-        read -r -a volume_values <<< "$orig_volume"
-        pactl set-sink-input-volume "$sid" "${volume_values[@]}" >/dev/null 2>&1 || true
-      fi
-    done < "$MAP_FILE"
-  fi
-
-  rm -rf "$STATE_DIR" >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-"$TRACKREC_SETUP"
-
-pat_lc="$(echo "$pattern" | tr '[:upper:]' '[:lower:]')"
-
-match_and_move_new_streams() {
-  local ids id block orig_sink orig_volume app bin media hay
-
-  [[ -d "$STATE_DIR" ]] || return 0
-  [[ -e "$SEEN_FILE" ]] || return 0
-  [[ -e "$MAP_FILE" ]] || return 0
-
-  ids="$(pactl list short sink-inputs | awk '{print $1}' || true)"
-  [[ -z "$ids" ]] && return 0
-
-  for id in $ids; do
-    [[ -d "$STATE_DIR" ]] || return 0
-    [[ -e "$SEEN_FILE" ]] || return 0
-    [[ -e "$MAP_FILE" ]] || return 0
-
-    if grep -qx "$id" "$SEEN_FILE" 2>/dev/null; then
-      continue
-    fi
-
-    block="$(LC_ALL=C pactl list sink-inputs | sed -n "/Sink Input #$id\b/,/^$/p")"
-    orig_sink="$(echo "$block" | sed -n 's/^[[:space:]]*Sink: \([0-9]\+\).*/\1/p' | head -n1)"
-    [[ -z "$orig_sink" ]] && { [[ -e "$SEEN_FILE" ]] && echo "$id" >> "$SEEN_FILE"; continue; }
-
-    app="$(echo "$block" | sed -n 's/.*application\.name = "\(.*\)".*/\1/p')"
-    bin="$(echo "$block" | sed -n 's/.*application\.process\.binary = "\(.*\)".*/\1/p')"
-    media="$(echo "$block" | sed -n 's/.*media\.name = "\(.*\)".*/\1/p')"
-
-    hay="$(printf "%s\n%s\n%s\n" "$app" "$bin" "$media" | tr '[:upper:]' '[:lower:]')"
-
-    if echo "$hay" | grep -qF "$pat_lc"; then
-      orig_volume=""
-      if [[ "$FORCE_VOLUME" -eq 1 ]]; then
-        orig_volume="$(echo "$block" | awk '/^[[:space:]]*Volume:/ {
-          for (i = 1; i < NF; i++) {
-            if ($i ~ /^[0-9]+$/ && $(i+1) == "/") {
-              printf "%s%s", sep, $i
-              sep = " "
-            }
-          }
-          print ""
-          exit
-        }')"
-      fi
-      if pactl move-sink-input "$id" rec >/dev/null 2>&1; then
-        [[ -e "$MAP_FILE" ]] && printf "%s\t%s\t%s\n" "$id" "$orig_sink" "$orig_volume" >> "$MAP_FILE"
-        [[ -n "$orig_volume" ]] && pactl set-sink-input-volume "$id" 100% >/dev/null 2>&1 || true
-      else
-        echo "Warning: failed to move sink-input #$id to rec" >&2
-      fi
-    fi
-
-    [[ -e "$SEEN_FILE" ]] && echo "$id" >> "$SEEN_FILE"
-  done
-}
-
-match_and_move_new_streams
-
-mkdir -p "$OUTDIR"
-
-[[ "$LISTEN" -eq 1 ]] && "$TRACKREC_LISTEN_ON"
-
-if [[ "$FOLLOW" -eq 1 ]]; then
-  (
-    while [[ -d "$STATE_DIR" ]]; do
-      match_and_move_new_streams
-      sleep "$FOLLOW_INTERVAL"
-    done
-  ) &
-  FOLLOW_PID="$!"
-fi
+mkdir -p -- "$OUTDIR"
 
 echo "Recording '$pattern' → $OUTDIR"
 echo "Format: $FORMAT @ $SAMPLE_RATE Hz"
@@ -238,7 +106,9 @@ extra_args=()
 dedupe_args=()
 [[ "$DEDUPE" -eq 1 ]] && dedupe_args+=(--dedupe)
 
-"$RECORDER" \
+exec python3 -B "$SCRIPT_DIR/trackrec-session.py" run \
+  --pattern="$pattern" --listen "$LISTEN" --follow "$FOLLOW" \
+  --interval "$FOLLOW_INTERVAL" --force-volume "$FORCE_VOLUME" -- \
   --source rec.monitor \
   --out "$OUTDIR" \
   --player "$PLAYER" \
@@ -248,14 +118,4 @@ dedupe_args=()
   --autoskip "$AUTOSKIP" \
   --autoskip-delay "$AUTOSKIP_DELAY" \
   "${extra_args[@]}" \
-  "${dedupe_args[@]}" &
-RECORDER_PID="$!"
-printf '%s\n' "$RECORDER_PID" > "$RECORDER_PID_FILE"
-
-set +e
-wait "$RECORDER_PID"
-recorder_status="$?"
-set -e
-RECORDER_PID=""
-
-exit "$recorder_status"
+  "${dedupe_args[@]}"

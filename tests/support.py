@@ -30,10 +30,10 @@ class CommandTest(unittest.TestCase):
             "TMPDIR": str(self.scratch),
         }
 
-    def command(self, *args, check=False):
+    def command(self, *args, check=False, timeout=15):
         return subprocess.run(
             args, cwd=self.scratch, env=self.env, stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, timeout=15, check=check,
+            capture_output=True, text=True, timeout=timeout, check=check,
         )
 
     def stub(self, name, body):

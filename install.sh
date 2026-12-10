@@ -114,6 +114,8 @@ CORE_TOOLS=(
   trackrec-normalize
   trackrec-route
   trackrec-run
+  trackrec-session.py
+  trackrec_runtime.py
   trackrec-setup
   trackrec-status
   trackrec-stem

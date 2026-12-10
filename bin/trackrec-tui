@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
+import sys
 import time
 from pathlib import Path
 from typing import Optional
 
 from textual.app import App, ComposeResult
 from textual.widgets import Footer, Header, Static, Input
+from trackrec_runtime import STOP_TIMEOUT, read_recording
 
 SCRIPT_PATH = Path(__file__).resolve()
 SCRIPT_DIR = SCRIPT_PATH.parent
@@ -18,7 +21,6 @@ TRACKREC_ENRICH = SCRIPT_DIR / "trackrec-enrich"
 TRACKREC_STEM = SCRIPT_DIR / "trackrec-stem"
 
 CONFIG_FILE = Path.home() / ".config" / "trackrec" / "trackrec.conf"
-STATUS_FILE = Path(f"/run/user/{os.getuid()}/trackrec-run/recorder.status")
 
 
 class TrackrecTUI(App):
@@ -160,15 +162,12 @@ class TrackrecTUI(App):
         self.log_line("config saved")
 
     def read_status(self) -> None:
-        data: dict[str, str] = {}
-        if STATUS_FILE.exists():
-            for raw_line in STATUS_FILE.read_text(encoding="utf-8").splitlines():
-                line = raw_line.strip()
-                if not line or "=" not in line:
-                    continue
-                key, value = line.split("=", 1)
-                data[key.strip()] = value.strip()
-        self.status = data
+        try:
+            data, _, _, _ = read_recording()
+            self.status = {key: str(value) for key, value in data.items()
+                           if isinstance(value, (str, int))}
+        except (OSError, ValueError):
+            self.status = {"STATE": "status unavailable"}
 
     def is_bool_key(self, key: str) -> bool:
         return key in self.BOOL_KEYS
@@ -326,7 +325,8 @@ class TrackrecTUI(App):
         self.log_line(f"$ {' '.join(cmd)}")
 
         proc = await asyncio.create_subprocess_exec(
-            *cmd,
+            sys.executable, "-B", str(SCRIPT_DIR / "trackrec_runtime.py"),
+            str(os.getpid()), str(int(signal.SIGTERM)), *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
@@ -456,8 +456,28 @@ class TrackrecTUI(App):
             self.log_line("stop only applies to recording jobs")
             return
 
-        record_proc = self.process
+        await self.stop_recording()
 
+    async def stop_recording(self) -> bool:
+        record_proc = self.process if self.owns_process and self.current_job == "record" else None
+        if record_proc is not None:
+            try:
+                if record_proc.returncode is None:
+                    try:
+                        record_proc.terminate()
+                    except ProcessLookupError:
+                        pass
+                code = await asyncio.wait_for(record_proc.wait(), timeout=STOP_TIMEOUT + 2)
+            except asyncio.TimeoutError:
+                self.log_line("trackrec-run is still stopping")
+                return False
+            if code:
+                self.log_line(f"trackrec-run stop failed with code {code}")
+                return False
+            self.log_line("trackrec stop: done")
+            return True
+
+        # A TUI that did not start the session uses the normal CLI request.
         self.log_line(f"$ {TRACKREC_STOP}")
         proc = await asyncio.create_subprocess_exec(
             str(TRACKREC_STOP),
@@ -466,29 +486,20 @@ class TrackrecTUI(App):
         )
 
         try:
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=STOP_TIMEOUT + 2)
             if stdout:
                 for line in stdout.decode(errors="replace").splitlines():
                     self.log_line(line.strip())
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            self.log_line("trackrec-stop timed out")
-            return
-
-        if record_proc and record_proc.returncode is None:
+            if proc.returncode is None:
+                proc.kill()
             try:
-                await asyncio.wait_for(record_proc.wait(), timeout=7)
+                await asyncio.wait_for(proc.wait(), timeout=1)
             except asyncio.TimeoutError:
-                self.log_line("trackrec-run is still finalizing the current file")
-                return
-
-        if self.process is record_proc:
-            self.process = None
-            self.owns_process = False
-            self.current_job = "idle"
-
-        self.refresh_view()
+                pass
+            self.log_line("trackrec-stop timed out")
+            return False
+        return proc.returncode == 0
 
     async def action_config_view(self) -> None:
         self.view = "config"
@@ -584,34 +595,8 @@ class TrackrecTUI(App):
             return
 
         if self.owns_process and self.current_job == "record":
-            self.log_line("stopping owned trackrec-run before exit...")
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    str(TRACKREC_STOP),
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT,
-                )
-                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
-                if stdout:
-                    for line in stdout.decode(errors="replace").splitlines():
-                        self.log_line(line.strip())
-
-                if self.process and self.process.returncode is None:
-                    try:
-                        await asyncio.wait_for(self.process.wait(), timeout=7)
-                    except asyncio.TimeoutError:
-                        self.log_line(
-                            "trackrec-run is still finalizing the current file"
-                        )
-            except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
-                self.log_line("trackrec-stop timed out on exit")
-            except Exception as e:
-                self.log_line(f"stop on exit failed: {e}")
-
-            self.owns_process = False
-            self.current_job = "idle"
+            if not await self.stop_recording():
+                return
 
         if self.read_output_task and not self.read_output_task.done():
             self.read_output_task.cancel()

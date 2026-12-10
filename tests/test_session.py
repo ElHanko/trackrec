@@ -1,0 +1,537 @@
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+import unittest
+
+from support import CommandTest, FFMPEG, FFPROBE, ROOT
+
+
+PACTL = r"""#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+path = Path(os.environ["AUDIO_FIXTURE"])
+state = json.loads(path.read_text())
+args = sys.argv[1:]
+if args[:2] == ["-f", "json"]:
+    args = args[2:]
+if args == ["info"]:
+    print(json.dumps({"server_name": "Fixture", "default_sink_name": "speakers"}))
+elif args == ["get-default-sink"]:
+    print("speakers")
+elif args[0] == "list":
+    print(json.dumps(state[args[1]]))
+else:
+    if args[0] == "load-module":
+        name, *options = args[1:]
+        number = 60 + len(state["modules"])
+        state["modules"].append({"name": name, "index": number, "argument": " ".join(options)})
+        if name == "module-null-sink":
+            state["sinks"].append({"name": "rec", "index": 9})
+            state["sources"].append({"name": "rec.monitor", "index": 9})
+        print(number)
+    elif args[0] == "unload-module":
+        module = next(row for row in state["modules"] if row["index"] == int(args[1]))
+        state["modules"].remove(module)
+        if module["name"] == "module-null-sink":
+            state["sinks"] = [s for s in state["sinks"] if s["name"] != "rec"]
+            state["sources"] = [s for s in state["sources"] if s["name"] != "rec.monitor"]
+    else:
+        stream = next(s for s in state["sink-inputs"] if s["index"] == int(args[1]))
+        if args[0] == "move-sink-input":
+            operation = "move" if args[2] == "rec" else "restore"
+            if path.with_name(f"hold-{operation}").exists():
+                path.with_name(f"{operation}-started").touch()
+                deadline = time.monotonic() + 1.8
+                while not path.with_name(f"release-{operation}").exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            if args[2] == "rec" and path.with_name("timeout-move").exists():
+                time.sleep(60)
+            if args[2] != "rec" and path.with_name("fail-restore").exists():
+                raise SystemExit(7)
+            stream["sink"] = 9 if args[2] == "rec" else 1
+        elif args[0] == "set-sink-input-volume":
+            if args[2] != "100%" and path.with_name("fail-volume").exists():
+                raise SystemExit(7)
+            levels = [65536, 65536] if args[2:] == ["100%"] else list(map(int, args[2:]))
+            stream["volume"] = dict(zip(("front-left", "front-right"),
+                                        ({"value": level} for level in levels)))
+        else:
+            raise SystemExit(7)
+    temp = path.with_suffix(f".{os.getpid()}")
+    temp.write_text(json.dumps(state))
+    temp.replace(path)
+    with path.with_name("pactl.log").open("a") as log:
+        print(" ".join(args), file=log)
+"""
+
+DBUS = r"""
+import os
+from pathlib import Path
+import time
+
+class SessionBus:
+    def list_names(self):
+        if os.environ.get("AUDIO_PLAYER") == "hanging":
+            Path(os.environ["AUDIO_FIXTURE"]).with_name("player-wait").touch()
+            time.sleep(60)
+        return [] if os.environ.get("AUDIO_PLAYER") == "missing" else ["org.mpris.MediaPlayer2.fixture"]
+    def get_object(self, *args):
+        return self
+    def add_signal_receiver(self, *args, **kwargs):
+        pass
+    def Get(self, interface, key):
+        if key == "PlaybackStatus":
+            return os.environ.get("AUDIO_PLAYBACK", "Playing")
+        return {"mpris:trackid": "/fixture/1", "xesam:title": 'Fixture\t"track"\u0001',
+                "xesam:artist": ["Fixture"], "xesam:url": "fixture:track:1"}
+
+def Interface(obj, interface):
+    return obj
+"""
+
+GLIB = """
+import time
+
+callbacks = []
+
+def add(delay, fn):
+    callbacks.append((time.monotonic() + delay, delay, fn))
+
+class MainLoop:
+    def run(self):
+        self.running = True
+        while self.running:
+            for entry in callbacks[:]:
+                due, delay, fn = entry
+                if time.monotonic() >= due:
+                    callbacks.remove(entry)
+                    if fn():
+                        add(delay, fn)
+            time.sleep(0.01)
+    def quit(self):
+        self.running = False
+
+class GLib:
+    MainLoop = MainLoop
+    timeout_add = staticmethod(lambda delay, fn: add(delay / 1000, fn))
+    timeout_add_seconds = staticmethod(add)
+"""
+
+ENCODER = r"""#!/usr/bin/env python3
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+
+mode = os.environ.get("AUDIO_ENCODER", "fixture")
+if mode == "corrupt-on-stop":
+    sys.stdin.buffer.read()
+    Path(sys.argv[-1]).write_bytes(Path(os.environ["AUDIO_CORRUPT_FLAC"]).read_bytes())
+    raise SystemExit(0)
+if mode in ("failure", "hanging", "bad-success"):
+    Path(sys.argv[-1]).write_bytes(b"synthetic invalid audio")
+    if mode == "failure":
+        raise SystemExit(7)
+    if mode == "bad-success":
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    time.sleep(60)
+    raise SystemExit(7)
+args = sys.argv[1:]
+offset = args.index("-ar")
+args[offset:offset+6] = ["-re", "-f", "lavfi", "-i", "sine=sample_rate=44100:duration=60"]
+args[-1:-1] = ["-flush_packets", "1"]
+os.execv(os.environ["REAL_FFMPEG"], ["ffmpeg", *args])
+"""
+
+
+@unittest.skipUnless(sys.platform == "linux" and FFMPEG and FFPROBE, "requires Linux and FFmpeg")
+class SessionTest(CommandTest):
+    def setUp(self):
+        super().setUp()
+        self.trackrec = ROOT / "bin/trackrec"
+        self.session = self.scratch / "trackrec-run/session.json"
+        self.recording = self.session.with_name("recorder.status")
+        self.fixture = self.scratch / "audio.json"
+        self.log = self.scratch / "session.log"
+        self.audio_state = {
+            "sinks": [{"name": "speakers", "index": 1}],
+            "sources": [], "modules": [], "sink-inputs": [self.stream(27)],
+        }
+        self.fixture.write_text(json.dumps(self.audio_state))
+        self.env.update(XDG_RUNTIME_DIR=str(self.scratch), AUDIO_FIXTURE=str(self.fixture),
+                        REAL_FFMPEG=FFMPEG, PYTHONPATH=str(self.scratch / "modules"))
+        for path, text in (
+            (self.bin / "pactl", PACTL),
+            (self.bin / "ffmpeg", ENCODER),
+            (self.scratch / "modules/dbus/__init__.py", DBUS),
+            (self.scratch / "modules/dbus/mainloop/glib.py", "def DBusGMainLoop(**kwargs): pass\n"),
+            (self.scratch / "modules/gi/repository.py", GLIB),
+            (self.scratch / "modules/gi/__init__.py", ""),
+        ):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+            path.chmod(0o755)
+
+    @staticmethod
+    def stream(index):
+        return {
+            "index": index, "client": 55, "sink": 1, "channel_map": "front-left,front-right",
+            "properties": {"application.name": "fixture", "object.serial": str(index)},
+            "volume": {"front-left": {"value": 41000}, "front-right": {"value": 42000}},
+        }
+
+    def load(self, path):
+        return json.loads(path.read_text()) if path.exists() else {}
+
+    def until(self, condition, timeout=12):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            value = condition()
+            if value:
+                return value
+            time.sleep(0.03)
+        self.fail(f"Condition not reached. Session log:\n{self.log.read_text() if self.log.exists() else ''}")
+
+    def start(self, *args, ignore_interrupt=False):
+        command = [str(self.trackrec), "run", "fixture", "--out", str(self.input),
+                   "--min-seconds", "0", "--follow-interval", "0.1", *args]
+        if ignore_interrupt:
+            command = [sys.executable, "-B", "-c",
+                       "import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_IGN); "
+                       "os.execv(sys.argv[1], sys.argv[1:])", *command]
+        with self.log.open("a") as log:
+            process = subprocess.Popen(
+                command, cwd=self.scratch, env=self.env, stdout=log, stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL, start_new_session=True,
+            )
+        self.addCleanup(self.cleanup_process, process)
+        return process
+
+    def cleanup_process(self, process):
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=14)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=2)
+
+    def current_streams(self):
+        return self.load(self.fixture)["sink-inputs"]
+
+    def assert_restored(self):
+        self.assertEqual(self.current_streams(), [self.stream(27)])
+        self.assertEqual(self.load(self.fixture)["modules"], [])
+        self.assertEqual(self.load(self.session)["routes"], [])
+
+    def stop(self):
+        return self.command(self.trackrec, "stop", timeout=33)
+
+    def status(self):
+        return json.loads(self.command(self.trackrec, "status", "--json", check=True).stdout)
+
+    def recording_data(self):
+        def active():
+            data = self.load(self.recording)
+            return data if data.get("STATE") == "recording" else None
+        return self.until(active)
+
+    def wait_for_audio(self):
+        existing = set(self.input.glob("*.flac"))
+        data = self.recording_data()
+        partial = Path(data["FILE"])
+        self.until(lambda: partial.is_file() and partial.stat().st_size > 9000)
+        self.assertEqual(partial.suffix, ".part")
+        self.assertEqual(set(self.input.glob("*.flac")), existing)
+        return data
+
+    def assert_playable(self, file):
+        self.command(FFMPEG, "-v", "error", "-xerror", "-i", file, "-f", "null", "-", check=True)
+
+    def test_parallel_start_stop_and_restart_with_real_encoder(self):
+        first = self.start("--listen")
+        self.wait_for_audio()
+        self.assertEqual(self.status()["encoder_running"], 1)
+        second = self.command(self.trackrec, "run", "fixture", "--out", self.input)
+        self.assertNotEqual(second.returncode, 0)
+        self.assertIn("already running", second.stderr)
+        stop = self.stop()
+        self.assertEqual(stop.returncode, 0, stop.stderr)
+        self.assertEqual(first.wait(timeout=3), 0)
+        self.assertEqual(self.stop().returncode, 0)
+        self.assert_restored()
+        self.assertEqual(self.status()["recorder_running"], 0)
+        self.assertEqual(self.load(self.recording)["LAST_RESULT"], "KEEP")
+        path, = self.input.glob("*.flac")
+        self.assert_playable(path)
+        self.assertEqual((self.input / ".spotify_index").read_text(), "fixture:track:1\n")
+        again = self.start("--no-dedupe")
+        self.wait_for_audio()
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(again.wait(timeout=3), 0)
+        self.assertEqual(len(list(self.input.glob("*.flac"))), 2)
+
+    def test_ctrl_c_is_handled_when_sigint_was_inherited_ignored(self):
+        runner = self.start(ignore_interrupt=True)
+        self.wait_for_audio()
+        os.killpg(runner.pid, signal.SIGINT)
+        self.assertEqual(runner.wait(timeout=10), 0, self.log.read_text())
+        self.assert_restored()
+        path, = self.input.glob("*.flac")
+        self.assert_playable(path)
+
+    def test_good_flac_after_encoder_sigint_is_kept_without_indexing(self):
+        runner = self.start()
+        data = self.wait_for_audio()
+        os.kill(data["ENCODER"]["pid"], signal.SIGINT)
+        self.assertNotEqual(runner.wait(timeout=10), 0)
+        state = self.load(self.recording)
+        self.assertEqual(state["ENCODER_EXIT_CODE"], "255")
+        self.assertEqual(state["LAST_RESULT"], "PARTIAL")
+        self.assert_playable(Path(state["LAST_FILE"]))
+        self.assertFalse((self.input / ".spotify_index").exists())
+        self.assert_restored()
+
+    def test_failed_encoder_is_detected_without_mpris_changes(self):
+        self.env["AUDIO_ENCODER"] = "failure"
+        runner = self.start()
+        self.assertNotEqual(runner.wait(timeout=7), 0)
+        state = self.load(self.recording)
+        self.assertEqual(state["LAST_RESULT"], "ERROR")
+        self.assertEqual(state["ENCODER_EXIT_CODE"], "7")
+        self.assertEqual(Path(state["LAST_FILE"]).suffix, ".part")
+        self.assertEqual(list(self.input.glob("*.flac")), [])
+        self.assertFalse((self.input / ".spotify_index").exists())
+        self.assertEqual(self.status()["encoder_running"], 0)
+        self.assert_restored()
+
+    def test_bad_output_with_encoder_exit_zero_is_not_published_or_indexed(self):
+        self.env["AUDIO_ENCODER"] = "bad-success"
+        runner = self.start()
+        self.assertNotEqual(runner.wait(timeout=7), 0)
+        state = self.load(self.recording)
+        self.assertEqual((state["LAST_RESULT"], state["ENCODER_EXIT_CODE"]), ("ERROR", "0"))
+        self.assertEqual(list(self.input.glob("*.flac")), [])
+        self.assertFalse((self.input / ".spotify_index").exists())
+
+    def test_decoding_error_after_successful_stop_is_not_published_or_indexed(self):
+        damaged = self.scratch / "damaged.flac"
+        self.command(FFMPEG, "-v", "error", "-f", "lavfi", "-i", "sine=duration=1",
+                     "-c:a", "flac", damaged, check=True)
+        data = bytearray(damaged.read_bytes())
+        data[-1] ^= 0x80  # Corrupt the last frame's checksum, leaving its header intact.
+        damaged.write_bytes(data)
+        self.env.update(AUDIO_ENCODER="corrupt-on-stop", AUDIO_CORRUPT_FLAC=str(damaged))
+        runner = self.start()
+        self.recording_data()
+        self.assertNotEqual(self.stop().returncode, 0)
+        self.assertNotEqual(runner.wait(timeout=3), 0)
+        state = self.load(self.recording)
+        self.assertEqual((state["LAST_RESULT"], state["ENCODER_EXIT_CODE"]), ("ERROR", "0"))
+        self.assertEqual(Path(state["LAST_FILE"]).read_bytes(), data)
+        self.assertFalse(list(self.input.glob("*.flac")))
+        self.assertFalse((self.input / ".spotify_index").exists())
+        self.assert_restored()
+
+    def test_encoder_ignoring_term_is_terminated_with_a_bounded_wait(self):
+        self.env["AUDIO_ENCODER"] = "hanging"
+        runner = self.start()
+        self.recording_data()
+        result = self.stop()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotEqual(runner.wait(timeout=3), 0)
+        self.assertEqual(self.load(self.recording)["ENCODER_STATE"], "killed")
+        self.assertEqual(self.status()["encoder_running"], 0)
+        self.assert_restored()
+
+    def test_hanging_recorder_is_stopped_and_routing_is_restored(self):
+        self.env["AUDIO_PLAYER"] = "hanging"
+        runner = self.start()
+        self.until(lambda: (self.scratch / "player-wait").exists())
+        result = self.stop()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotEqual(runner.wait(timeout=3), 0)
+        self.assertIn("Terminating its process group", self.log.read_text())
+        self.assertEqual(self.status()["recorder_running"], 0)
+        self.assert_restored()
+        self.assertEqual(self.stop().returncode, 0)
+
+    def test_failed_start_releases_owned_sink_and_streams(self):
+        self.env["AUDIO_PLAYER"] = "missing"
+        runner = self.start("--listen")
+        self.assertNotEqual(runner.wait(timeout=7), 0)
+        self.assert_restored()
+        self.assertEqual(self.load(self.session)["phase"], "failed")
+
+    def test_no_late_follower_move_after_restore(self):
+        self.env["AUDIO_PLAYBACK"] = "Paused"
+        runner = self.start()
+        self.until(lambda: self.load(self.session).get("phase") == "running")
+        (self.scratch / "hold-move").touch()
+        state = self.load(self.fixture)
+        state["sink-inputs"].append(self.stream(28))
+        temp = self.fixture.with_suffix(".updated")
+        temp.write_text(json.dumps(state))
+        temp.replace(self.fixture)
+        self.until(lambda: (self.scratch / "move-started").exists())
+        stop = subprocess.Popen(
+            [self.trackrec, "stop"], env=self.env, cwd=self.scratch,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(self.cleanup_process, stop)
+        self.until(lambda: list(self.session.parent.glob("stop.*")))
+        for row in self.load(self.session)["routes"]:
+            self.assertEqual(row["orig_sink"], 1)
+        self.assertEqual(self.current_streams()[0]["sink"], 9)
+        (self.scratch / "release-move").touch()
+        _, error = stop.communicate(timeout=10)
+        self.assertEqual(stop.returncode, 0, error)
+        self.assertEqual(runner.wait(timeout=3), 0)
+        self.assertEqual(self.current_streams(), [self.stream(27), self.stream(28)])
+        log = (self.scratch / "pactl.log").read_text().splitlines()
+        self.assertLess(log.index("move-sink-input 28 rec"), log.index("move-sink-input 28 1"))
+
+    def test_failed_restore_is_reported_and_can_be_retried(self):
+        self.env["AUDIO_PLAYBACK"] = "Paused"
+        runner = self.start()
+        self.until(lambda: self.load(self.session).get("phase") == "running")
+        failure = self.scratch / "fail-restore"
+        failure.touch()
+        result = self.stop()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotEqual(runner.wait(timeout=3), 0)
+        self.assertEqual(self.load(self.session)["phase"], "cleanup_failed")
+        self.assertEqual(self.load(self.session)["routes"][0]["volume"], [41000, 42000])
+        self.assertEqual(self.current_streams()[0]["sink"], 9)
+        failure.unlink()
+        result = self.stop()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_restored()
+
+    def test_volume_failure_is_retried_after_the_sink_was_restored(self):
+        self.env["AUDIO_PLAYBACK"] = "Paused"
+        runner = self.start()
+        self.until(lambda: self.load(self.session).get("phase") == "running")
+        failure = self.scratch / "fail-volume"
+        failure.touch()
+        result = self.stop()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotEqual(runner.wait(timeout=3), 0)
+        self.assertEqual(self.current_streams()[0]["sink"], 1)
+        self.assertEqual(self.current_streams()[0]["volume"]["front-left"]["value"], 65536)
+        self.assertEqual(self.load(self.session)["routes"][0]["volume"], [41000, 42000])
+        failure.unlink()
+        result = self.stop()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_restored()
+
+    def test_move_timeout_keeps_the_routing_journal_for_recovery(self):
+        (self.scratch / "timeout-move").touch()
+        runner = self.start()
+        self.assertNotEqual(runner.wait(timeout=7), 0, self.log.read_text())
+        stale = self.load(self.session)
+        self.assertEqual(stale["phase"], "cleanup_failed")
+        self.assertEqual(stale["routes"][0]["orig_sink"], 1)
+        result = self.stop()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_restored()
+
+    def test_replaced_stream_and_preexisting_audio_modules_are_not_modified(self):
+        self.audio_state["sinks"].append({"name": "rec", "index": 9})
+        self.audio_state["sources"].append({"name": "rec.monitor", "index": 9})
+        self.audio_state["modules"].append(
+            {"name": "module-loopback", "index": 42, "argument": "source=rec.monitor sink=speakers"},
+        )
+        self.fixture.write_text(json.dumps(self.audio_state))
+        self.env["AUDIO_PLAYBACK"] = "Paused"
+        runner = self.start("--listen", "--no-follow")
+        self.until(lambda: self.load(self.session).get("phase") == "running")
+        replacement = self.stream(27)
+        replacement["properties"]["object.serial"] = "different-stream"
+        self.audio_state["sink-inputs"] = [replacement]
+        temp = self.fixture.with_suffix(".updated")
+        temp.write_text(json.dumps(self.audio_state))
+        temp.replace(self.fixture)
+        result = self.stop()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(runner.wait(timeout=3), 0)
+        self.assertEqual(self.load(self.fixture), self.audio_state)
+        self.assertEqual(self.load(self.session)["routes"], [])
+
+    def test_stale_process_identity_and_legacy_pid_do_not_signal_foreign_process(self):
+        foreign = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(self.cleanup_process, foreign)
+        self.session.parent.mkdir()
+        self.session.with_name("recorder.pid").write_text(f"{foreign.pid}\n")
+        stale = {"pid": foreign.pid, "start_time": -1}
+        self.session.write_text(json.dumps({
+            "id": "0" * 32, "phase": "running", "owner": stale, "recorder": stale,
+            "routes": [], "modules": [],
+        }))
+        self.assertEqual(self.status()["session_phase"], "interrupted")
+        self.assertEqual(self.status()["recorder_running"], 0)
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertIsNone(foreign.poll())
+
+    def test_stop_during_startup_recovery_targets_the_new_session(self):
+        self.audio_state["sinks"].append({"name": "rec", "index": 9})
+        self.audio_state["sink-inputs"][0]["sink"] = 9
+        self.fixture.write_text(json.dumps(self.audio_state))
+        self.session.parent.mkdir()
+        self.session.write_text(json.dumps({
+            "id": "0" * 32, "phase": "running",
+            "owner": {"pid": os.getpid(), "start_time": -1}, "recorder": None,
+            "routes": [{"id": 27, "identity": [55, "27", None], "orig_sink": 1, "volume": []}],
+            "modules": [],
+        }))
+        self.env["AUDIO_PLAYBACK"] = "Paused"
+        (self.scratch / "hold-restore").touch()
+        runner = self.start()
+        self.until(lambda: (self.scratch / "restore-started").exists())
+        result = self.stop()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(runner.wait(timeout=5), 0)
+        self.assertEqual(self.current_streams(), [self.stream(27)])
+        self.assertEqual(self.status()["session_phase"], "stopped")
+
+    def test_json_preserves_metadata_containing_control_characters(self):
+        runner = self.start()
+        self.wait_for_audio()
+        title = 'Fixture\t"track"\u0001'
+        self.assertEqual(self.status()["recorder_state"]["title"], title)
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(runner.wait(timeout=3), 0)
+
+    def test_supervisor_death_releases_children_before_recovery(self):
+        runner = self.start()
+        self.wait_for_audio()
+        runner.kill()
+        runner.wait(timeout=3)
+        result = self.stop()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_restored()
+        status = self.status()
+        self.assertEqual((status["recorder_running"], status["encoder_running"]), (0, 0))
+
+    def test_recorder_death_does_not_leave_an_encoder_or_index_a_partial(self):
+        runner = self.start()
+        data = self.wait_for_audio()
+        recorder = self.load(self.session)["recorder"]
+        os.kill(recorder["pid"], signal.SIGKILL)
+        self.assertNotEqual(runner.wait(timeout=10), 0)
+        self.assertTrue(Path(data["FILE"]).exists())
+        self.assertFalse((self.input / ".spotify_index").exists())
+        self.assertEqual(self.stop().returncode, 0)
+        self.assert_restored()
+        status = self.status()
+        self.assertEqual((status["recorder_running"], status["encoder_running"]), (0, 0))
