@@ -41,18 +41,15 @@ USAGE
 
 need_cmd() { command -v "$1" >/dev/null 2>&1 || { echo "Missing command: $1" >&2; exit 3; }; }
 
-# Load .env if present (project-local or HOME)
+# Load the private Trackrec .env if present
 load_env() {
-  local f
-  for f in ".env" "$HOME/.config/trackrec/.env"; do
-    if [[ -f "$f" ]]; then
-      set -a
-      # shellcheck disable=SC1090
-      source "$f"
-      set +a
-      return 0
-    fi
-  done
+  local f="$HOME/.config/trackrec/.env"
+  if [[ -f "$f" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "$f"
+    set +a
+  fi
   return 0
 }
 
@@ -112,7 +109,7 @@ while [[ $# -gt 0 ]]; do
     -h|--help) usage; exit 0;;
     --*)
       forward+=("$1"); shift
-      if [[ $# -gt 0 && "${forward[-1]}" =~ ^--spotify-client-(id|secret)$ ]]; then
+      if [[ $# -gt 0 && "${forward[-1]}" =~ ^--(spotify-client-(id|secret)|max-retries|sleep)$ ]]; then
         forward+=("${1:-}"); shift
       fi
       ;;
