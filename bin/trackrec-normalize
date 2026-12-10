@@ -62,19 +62,19 @@ load_trackrec_conf() {
 apply_preset() {
   case "$PRESET" in
     dj)
-      TARGET_I="-9"
-      TARGET_TP="-1.0"
-      TARGET_LRA="8"
+      TARGET_I="${TARGET_I:--9}"
+      TARGET_TP="${TARGET_TP:--1.0}"
+      TARGET_LRA="${TARGET_LRA:-8}"
       ;;
     streaming)
-      TARGET_I="-14"
-      TARGET_TP="-1.5"
-      TARGET_LRA="11"
+      TARGET_I="${TARGET_I:--14}"
+      TARGET_TP="${TARGET_TP:--1.5}"
+      TARGET_LRA="${TARGET_LRA:-11}"
       ;;
     safe)
-      TARGET_I="-12"
-      TARGET_TP="-1.5"
-      TARGET_LRA="10"
+      TARGET_I="${TARGET_I:--12}"
+      TARGET_TP="${TARGET_TP:--1.5}"
+      TARGET_LRA="${TARGET_LRA:-10}"
       ;;
     *)
       echo "ERROR: unknown preset '$PRESET' (use dj, streaming, safe)" >&2
@@ -97,10 +97,6 @@ PRESET="dj"
 TARGET_I=""
 TARGET_TP=""
 TARGET_LRA=""
-
-MANUAL_I=0
-MANUAL_TP=0
-MANUAL_LRA=0
 
 paths=()
 
@@ -131,19 +127,16 @@ while [[ $# -gt 0 ]]; do
     --target-i)
       TARGET_I="${2:-}"
       [[ -n "$TARGET_I" ]] || { echo "ERROR: --target-i requires a value" >&2; exit 2; }
-      MANUAL_I=1
       shift 2
       ;;
     --target-tp)
       TARGET_TP="${2:-}"
       [[ -n "$TARGET_TP" ]] || { echo "ERROR: --target-tp requires a value" >&2; exit 2; }
-      MANUAL_TP=1
       shift 2
       ;;
     --target-lra)
       TARGET_LRA="${2:-}"
       [[ -n "$TARGET_LRA" ]] || { echo "ERROR: --target-lra requires a value" >&2; exit 2; }
-      MANUAL_LRA=1
       shift 2
       ;;
     --*)
@@ -158,11 +151,6 @@ while [[ $# -gt 0 ]]; do
 done
 
 apply_preset
-
-# manual overrides win over preset
-[[ "$MANUAL_I" -eq 1 ]] || TARGET_I="${TARGET_I:-}"
-[[ "$MANUAL_TP" -eq 1 ]] || TARGET_TP="${TARGET_TP:-}"
-[[ "$MANUAL_LRA" -eq 1 ]] || TARGET_LRA="${TARGET_LRA:-}"
 
 load_trackrec_conf
 
