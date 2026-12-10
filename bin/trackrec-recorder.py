@@ -35,6 +35,7 @@ PLAY_EVENT_SETTLE_SECONDS = 0.12
 INDEX_RECORD = "# trackrec-complete-v1 "
 PLAYBACK_PROPERTIES = {"Metadata", "PlaybackStatus", "Rate"}
 MAX_PENDING_FINALIZATIONS = 2
+VALIDATION_TIMEOUT = 3
 FINALIZATION_STOP_TIMEOUT = 10
 
 
@@ -389,23 +390,42 @@ class Recorder:
         self.autoskip_source = GLib.timeout_add(delay * 1000, self._autoskip_next, generation, md)
 
     def _audio_duration(self, path):
+        deadline = time.monotonic() + VALIDATION_TIMEOUT
         stdout, stderr = checked_output(
-            ["ffprobe", "-v", "error", "-err_detect", "crccheck+explode", "-select_streams", "a",
-             "-count_frames", "-show_entries", "stream=codec_name,nb_read_frames,duration",
+            ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_name,duration",
              "-of", "json", "-i", path],
-            timeout=3, pass_fds=inherited_lock(),
+            timeout=VALIDATION_TIMEOUT, pass_fds=inherited_lock(),
         )
         if stderr.strip():
             raise RuntimeError(f"Audio validation failed: {stderr.strip()}")
         streams = json.loads(stdout).get("streams", [])
-        if (len(streams) != 1 or streams[0].get("codec_name") != self.out_format
-                or int(streams[0].get("nb_read_frames", 0)) <= 0):
-            raise RuntimeError("The recorder output has no decodable audio in the expected format")
-        try:
-            duration = float(streams[0]["duration"])
-        except (KeyError, ValueError):
-            return None
-        return duration if math.isfinite(duration) and duration > 0 else None
+        if len(streams) != 1 or streams[0].get("codec_name") != self.out_format:
+            raise RuntimeError("The recorder output does not have one audio stream in the expected format")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError("Audio validation timed out before decoding")
+        # Reset timestamps to sample counts so the duration comes from the
+        # actual decoded audio, even when the file header is out of date.
+        stdout, stderr = checked_output(
+            ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-err_detect", "crccheck+explode",
+             "-i", path, "-map", "0:a:0", "-af", "asetpts=N/SR/TB",
+             "-f", "null", "-", "-progress", "pipe:1", "-nostats"],
+            timeout=remaining, pass_fds=inherited_lock(),
+        )
+        if stderr.strip():
+            raise RuntimeError(f"Audio validation failed: {stderr.strip()}")
+        progress = dict(line.split("=", 1) for line in stdout.splitlines() if "=" in line)
+        decoded = progress.get("out_time_us", "")
+        if progress.get("progress") != "end" or not decoded.isdecimal() or int(decoded) == 0:
+            raise RuntimeError("The recorder output has no decoded samples")
+        duration = int(decoded) / 1_000_000
+        declared = streams[0].get("duration", "N/A")
+        if self.out_format == "flac" and declared != "N/A":
+            header_duration = float(declared)
+            mismatch = header_duration > 0 and abs(header_duration - duration) > 0.00001
+            if not math.isfinite(header_duration) or mismatch:
+                raise RuntimeError("Decoded samples do not match the FLAC header")
+        return duration
 
     def _publish(self, capture, stamp):
         # The temporary file is next to the destination and has no audio
@@ -491,7 +511,7 @@ class Recorder:
         self.capture = None
         self.failed |= termination != "finished"
         self._write_status(FILE="", STARTED_AT="", ENCODER=None, FINALIZING=len(self.finalizing),
-                           STATE="encoder_failed" if self.failed else "finalizing",
+                           STATE="encoder_failed" if self.failed else self.status["STATE"],
                            ENCODER_STATE=termination, ENCODER_EXIT_CODE=str(code))
         self.request_refresh(delay=0)
 
@@ -507,8 +527,7 @@ class Recorder:
             audio_seconds = self._audio_duration(capture.partial_path)
             if file_stamp(capture.partial_path) != stamp:
                 raise RuntimeError("The temporary recording changed during validation")
-            if audio_seconds is not None:
-                duration = audio_seconds
+            duration = audio_seconds
             if termination == "finished" and duration < self.min_seconds:
                 Path(capture.partial_path).unlink()
                 return FinalizedFile("DROP", duration, "")
@@ -517,7 +536,7 @@ class Recorder:
             length = capture.metadata["length"]
             expected = length / 1_000_000 if length else 0
             complete = (termination == "finished" and capture.end_reason in ("track_change", "player_stopped")
-                        and capture.covers_start and expected and audio_seconds is not None
+                        and capture.covers_start and expected
                         and abs(audio_seconds - expected) <= min(BOUNDARY_TOLERANCE, expected / 10))
             return FinalizedFile("KEEP" if complete else "PARTIAL", duration, capture.path, published)
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:

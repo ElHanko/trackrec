@@ -199,6 +199,9 @@ import signal
 import sys
 import time
 
+if "pulse" not in sys.argv:
+    os.execv(os.environ["REAL_FFMPEG"], ["ffmpeg", *sys.argv[1:]])
+
 mode = os.environ.get("AUDIO_ENCODER", "fixture")
 if mode == "file-on-stop":
     sys.stdin.buffer.read()
@@ -208,7 +211,7 @@ if mode == "file-on-stop":
         release.with_suffix(".started").touch()
         while not release.exists():
             time.sleep(0.01)
-    Path(sys.argv[-1]).write_bytes(Path(os.environ["AUDIO_CAPTURE_FLAC"]).read_bytes())
+    Path(sys.argv[-1]).write_bytes(Path(os.environ["AUDIO_CAPTURE_FILE"]).read_bytes())
     raise SystemExit(0)
 if mode in ("failure", "hanging", "bad-success"):
     Path(sys.argv[-1]).write_bytes(b"synthetic invalid audio")
@@ -428,7 +431,7 @@ class SessionTest(SessionFixture):
         data = bytearray(damaged.read_bytes())
         data[-1] ^= 0x80  # Corrupt the last frame's checksum, leaving its header intact.
         damaged.write_bytes(data)
-        self.env.update(AUDIO_ENCODER="file-on-stop", AUDIO_CAPTURE_FLAC=str(damaged))
+        self.env.update(AUDIO_ENCODER="file-on-stop", AUDIO_CAPTURE_FILE=str(damaged))
         runner = self.start()
         self.recording_data()
         self.assertNotEqual(self.stop().returncode, 0)

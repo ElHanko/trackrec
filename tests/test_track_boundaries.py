@@ -42,9 +42,9 @@ class TrackBoundaryTest(SessionFixture):
     def track_started(self, number):
         return self.wait_state(STATE="recording", SPOTIFY_URL=f"fixture:track:{number}")
 
-    def prepared_capture(self):
-        audio = self.audio(self.scratch / "capture.flac")
-        self.env.update(AUDIO_ENCODER="file-on-stop", AUDIO_CAPTURE_FLAC=str(audio))
+    def prepared_capture(self, extension="flac"):
+        audio = self.audio(self.scratch / f"capture.{extension}")
+        self.env.update(AUDIO_ENCODER="file-on-stop", AUDIO_CAPTURE_FILE=str(audio))
         return audio
 
     def hold_probe(self):
@@ -172,6 +172,37 @@ exec {quote(FFPROBE)} "$@"
         self.assertEqual(recover.wait(timeout=3), 0)
         self.assertEqual(complete.read_bytes(), b"damaged after recording")
 
+    def test_truncated_flac_with_intact_frames_does_not_count_as_complete(self):
+        source = self.prepared_capture()
+        positions = self.command(FFPROBE, "-v", "error", "-select_streams", "a:0", "-show_packets",
+                                 "-show_entries", "packet=pos", "-of", "csv=p=0", source, check=True)
+        offsets = [int(line) for line in positions.stdout.splitlines()]
+        truncated = source.read_bytes()[:offsets[len(offsets) // 2]]
+        source.write_bytes(truncated)
+        self.set_track(1, announce=False)
+        runner = self.start()
+        self.track_started(1)
+        self.notify({"PlaybackStatus": "Stopped"})
+        state = self.wait_state(LAST_END_REASON="player_stopped")
+        self.assertEqual(state["LAST_RESULT"], "ERROR")
+        self.assertNotEqual(runner.wait(timeout=6), 0)
+        self.assertEqual(Path(state["LAST_FILE"]).read_bytes(), truncated)
+        self.assertFalse(list(self.input.glob("*.flac")))
+        self.assertFalse((self.input / ".spotify_index").exists())
+
+    def test_mp3_coverage_uses_decoded_samples(self):
+        self.prepared_capture("mp3")
+        self.set_track(1, announce=False)
+        runner = self.start("--format", "mp3")
+        self.track_started(1)
+        self.notify({"PlaybackStatus": "Stopped"})
+        state = self.wait_state(LAST_RESULT="KEEP", LAST_END_REASON="player_stopped")
+        self.assertEqual(state["LAST_DURATION"], "2.0")
+        self.assertEqual(Path(state["LAST_FILE"]).suffix, ".mp3")
+        self.assert_playable(Path(state["LAST_FILE"]))
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(runner.wait(timeout=3), 0)
+
     def test_old_autoskip_timer_cannot_advance_a_new_duplicate(self):
         self.index_fixture(self.prepared_capture(), 1, 2)
         self.set_track(1, announce=False)
@@ -202,6 +233,17 @@ exec {quote(FFPROBE)} "$@"
         self.assertEqual(self.stop().returncode, 0)
         self.assertEqual(runner.wait(timeout=3), 0)
         self.assertFalse((self.scratch / "next-calls").exists())
+
+    def test_autoskip_checks_current_metadata_when_the_signal_is_late(self):
+        self.index_fixture(self.prepared_capture(), 1)
+        self.set_track(1, announce=False)
+        runner = self.start("--autoskip", "1", "--autoskip-delay", "1")
+        self.wait_state(STATE="skipped", AUTOSKIP_PENDING="1")
+        self.set_track(2, announce=False)
+        self.track_started(2)
+        self.assertFalse((self.scratch / "next-calls").exists())
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(runner.wait(timeout=3), 0)
 
     def test_next_capture_starts_while_probe_is_pending_and_stop_drains_both(self):
         probe_started, release = self.hold_probe()
@@ -268,3 +310,18 @@ exec {quote(FFPROBE)} "$@"
         self.assertEqual(self.stop().returncode, 0)
         self.assertEqual(runner.wait(timeout=3), 0)
         self.assertFalse((self.input / "Fixture - Track 2.flac").exists())
+
+    def test_player_loss_publishes_partial_and_leaves_recorder_waiting(self):
+        self.set_track(1, announce=False)
+        runner = self.start()
+        self.wait_for_audio()
+        self.players["players"].pop(FIXTURE_PLAYER)
+        self.update_players({"sender": "org.freedesktop.DBus", "signal": "NameOwnerChanged",
+                             "args": [FIXTURE_PLAYER, ":1.42", ""]})
+        state = self.wait_state(STATE="waiting_player", FINALIZING=0,
+                                LAST_RESULT="PARTIAL", LAST_END_REASON="player_lost")
+        self.assert_playable(Path(state["LAST_FILE"]))
+        self.assertFalse((self.input / ".spotify_index").exists())
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(runner.wait(timeout=3), 0)
+        self.assert_restored()
