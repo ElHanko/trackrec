@@ -81,11 +81,48 @@ existing ones are reused. Stop requests are bounded and report an unconfirmed
 shutdown or cleanup as a failure.
 
 Active recordings use temporary `.part` names so post-processing sees only
-published audio files. A readable recording interrupted by an encoder failure
-is kept as a partial result and is excluded from duplicate tracking. The
-Recorder checks that audio decodes and keeps any nonempty file that fails this
-check or exceeds the three-second validation budget as a `.part` for inspection.
-`trackrec status --json` reports the session phase and encoder state.
+published audio files. The next encoder starts after the previous one exits.
+One worker checks the format, decodes the finished file and publishes it
+without overwriting an existing file. Validation has a three-second budget.
+Nonempty files that fail validation remain as `.part` files for inspection.
+At most two ended captures can await finalization. At capacity, the Recorder
+waits for a slot and then reads the current track. Short-lived tracks can be
+missed during this wait. Stop waits for the encoder and pending results, with
+a ten-second Recorder shutdown budget and supervisor escalation on failure.
+`trackrec status --json` reports the encoder, `finalizing` count and last end reason.
+
+## Track boundaries and duplicates
+
+The Recorder reads metadata, playback state, position and rate together from the
+selected MPRIS owner. It briefly groups related notifications. A status-only
+notification that resumes playback allows up to 120 ms for a metadata update
+before the next read. The track ID and URL distinguish real changes. Tags are
+fixed when the encoder starts so the file retains its capture-time metadata
+when the player updates the same track's tags.
+
+Pause and seek close the active segment. Continuing the same track starts
+another file. Separate segments preserve both sides of the interruption and
+leave any join available for inspection. Keeping one encoder open would retain
+pause silence and could combine material from opposite sides of a seek.
+Joining segments can produce one file when the positions and audio establish
+adjacent, ordered samples. TrackRec keeps the segments for this later decision.
+
+A capture can count as complete after a track change or player stop if it
+began within 250 ms of the start, ran continuously at normal speed and its
+decoded duration matches the MPRIS length within 250 ms or 10 percent of the
+length, whichever is smaller. Mid-track starts, pause and seek segments,
+TrackRec stops and player losses are partial. Unknown position or length also
+prevents a completeness decision. Track boundaries depend on the accuracy and
+timing of the player's events. The minimum-duration threshold still applies
+to normal encoder exits. Readable results from abnormal exits are kept as
+partial, even below that threshold.
+
+Duplicate detection uses URL, length, artist and title and requires an unchanged
+file previously validated as complete. TrackRec appends verification records
+and compatible URL lines to `.spotify_index`. Older URL-only lines are retained
+as history. TrackRec can record those tracks again to obtain verified results.
+Autoskip schedules one request for the current duplicate and checks the owner,
+playback and verified file again before calling MPRIS Next.
 
 ---
 
@@ -187,14 +224,29 @@ volume for the test stream with `pactl -f json list sink-inputs` and
    original output. Also unplug a disposable test output and confirm that
    cleanup either restores to the default output or reports a pending
    journal that can be retried after reconnecting.
-6. Play two synthetic tracks with distinct tones and a known transition.
-   Record the time from the player event to the next encoder start and check
-   the audio at both file boundaries. Encoder finalization and audio
-   validation are bounded and synchronous in the Recorder event loop. They can
-   delay the next capture, so record the observed gap and the test conditions.
-   In an isolated GLib experiment, adding a 0.7-second probe delay made the
-   first track-change callback take about 0.9 seconds. A second event scheduled
-   during that callback was handled about 0.8 seconds late.
+6. Play two synthetic tracks with distinct frequency sweeps and a known
+   transition. For example, generate two 12-second FLACs in the qualification
+   directory with `ffmpeg -f lavfi -i 'aevalsrc=0.25*sin(2*PI*(250*t+50*t*t)):s=44100:d=12' A.flac`
+   and repeat with `1800*t+50*t*t` for `B.flac`. Disable crossfade and keep
+   playback at normal speed. Alongside TrackRec, record a continuous reference
+   from the same `rec.monitor` with `ffmpeg -f pulse -i rec.monitor reference.flac`.
+7. Decode the reference and both TrackRec files to mono PCM at the same sample
+   rate using, for example, `ffmpeg -i A.flac -map 0:a:0 -ac 1 -ar 44100 -f f32le A.pcm`.
+   Align the last 250 ms of the first recording and the first 250 ms of
+   the second recording to the reference by cross-correlation. Measure
+   `1000 * (start_B - end_A) / sample_rate`, with `end_A` exclusive. A positive
+   value gives the missing milliseconds and a negative value gives the overlap.
+   Compare both aligned boundaries to the sweep transition in the reference to
+   identify audio assigned to the adjacent track. Report the player, format,
+   sample rate, event-to-encoder time and sample-based result. Repeat for a
+   natural transition and a manual skip, then check pause, seek and a player
+   restart for readable partials and correct index behavior.
+
+In three isolated runs per version with real FFmpeg, simulated MPRIS and a
+0.7-second probe delay, the median time from the track-change event to observing
+the next encoder fell from 1.36 to 0.57 seconds. In the revised runs, the
+previous validation was still pending when the next encoder started. Use the
+reference comparison to quantify the PipeWire audio gap during desktop qualification.
 
 ---
 
