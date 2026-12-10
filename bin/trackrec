@@ -41,6 +41,9 @@ case "$cmd" in
   normalize)
     exec "$SCRIPT_DIR/trackrec-normalize" "$@"
     ;;
+  stem)
+    exec "$SCRIPT_DIR/trackrec-stem" "$@"
+    ;;
   enrich)
     if [[ ! -x "$SCRIPT_DIR/trackrec-enrich" ]]; then
       echo "trackrec enrich is not installed." >&2
@@ -85,6 +88,7 @@ Usage:
   trackrec status [--json|--watch [SECONDS]]
   trackrec watch [SECONDS]
   trackrec normalize [options]
+  trackrec stem <recordings-dir>
   trackrec enrich [options]
   trackrec setup
   trackrec route [options]
