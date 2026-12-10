@@ -342,40 +342,41 @@ detect_gpu_profile() {
 
 need_cmd docker
 
-if [[ "$GPU_PROFILE" == "auto" ]]; then
-  GPU_PROFILE="$(detect_gpu_profile)"
-fi
+prepare_separator() {
+  if [[ "$GPU_PROFILE" == "auto" ]]; then
+    GPU_PROFILE="$(detect_gpu_profile)"
+  fi
 
-case "$GPU_PROFILE" in
-  pascal)
-    SEPARATOR_IMAGE="$PASCAL_IMAGE"
-    if [[ "$BUILD" -eq 1 ]] || ! docker_image_exists "$SEPARATOR_IMAGE"; then
-      build_pascal_image || exit 1
-    fi
-    ;;
-  modern)
-    SEPARATOR_IMAGE="$MODERN_IMAGE"
-    if [[ "$BUILD" -eq 1 ]] || ! docker_image_exists "$SEPARATOR_IMAGE"; then
-      build_modern_image || exit 1
-    fi
-    ;;
-  *)
-    error "Ungültiges GPU_PROFILE: $GPU_PROFILE (erlaubt: auto, pascal, modern)"
-    exit 2
-    ;;
-esac
+  case "$GPU_PROFILE" in
+    pascal)
+      SEPARATOR_IMAGE="$PASCAL_IMAGE"
+      if [[ "$BUILD" -eq 1 ]] || ! docker_image_exists "$SEPARATOR_IMAGE"; then
+        build_pascal_image || exit 1
+      fi
+      ;;
+    modern)
+      SEPARATOR_IMAGE="$MODERN_IMAGE"
+      if [[ "$BUILD" -eq 1 ]] || ! docker_image_exists "$SEPARATOR_IMAGE"; then
+        build_modern_image || exit 1
+      fi
+      ;;
+    *)
+      error "Ungültiges GPU_PROFILE: $GPU_PROFILE (erlaubt: auto, pascal, modern)"
+      exit 2
+      ;;
+  esac
 
-echo "[INFO] GPU-Profil: $GPU_PROFILE" | tee -a "$RUN_LOG"
-echo "[INFO] Image     : $SEPARATOR_IMAGE" | tee -a "$RUN_LOG"
+  echo "[INFO] GPU-Profil: $GPU_PROFILE" | tee -a "$RUN_LOG"
+  echo "[INFO] Image     : $SEPARATOR_IMAGE" | tee -a "$RUN_LOG"
 
-# ==========================
-#  CUDA-Laufzeittest
-# ==========================
-docker run --rm \
-  --gpus all \
-  --entrypoint python3 \
-  "$SEPARATOR_IMAGE" \
-  -c '
+  # ==========================
+  #  CUDA-Laufzeittest
+  # ==========================
+  docker run --rm \
+    --gpus all \
+    --entrypoint python3 \
+    "$SEPARATOR_IMAGE" \
+    -c '
 import torch
 
 print("PyTorch:", torch.__version__)
@@ -387,8 +388,9 @@ if torch.cuda.is_available():
 
 raise SystemExit(0 if torch.cuda.is_available() else 1)
 ' || {
-  error "CUDA im gewählten Image nicht verfügbar"
-  exit 1
+    error "CUDA im gewählten Image nicht verfügbar"
+    exit 1
+  }
 }
 
 # ==========================
@@ -440,35 +442,78 @@ validate_stem_file() {
   ' <<< "$probe"
 }
 
-archive_wav() {
-  local src="$1" dst="$2" tmp="$3" original current probe
-  if [[ -e "$dst" || -L "$dst" ]]; then
-    error "FLAC-Ziel existiert bereits, WAV bleibt erhalten: $dst"
+audio_hash() {
+  # Widen to Float64 or signed 64-bit PCM without reducing source precision.
+  # FFmpeg's default hash encoding (s16) can hide quantization.
+  ffmpeg -nostdin -v error -xerror -i "$1" -map 0:a:0 \
+    -c:a "$2" -f hash -hash sha256 -
+}
+
+archive_wav() (
+  local src="$1" dst="$2" archive="$2" staging=""
+  local original current source_spec format probe source_hash archive_hash verified hash_codec
+  if [[ -L "$src" || -L "$dst" ]] ||
+     ! original="$(stat -c '%d:%i:%s:%y:%z' -- "$src")"; then
+    error "WAV oder FLAC-Ziel nicht sicher prüfbar, WAV bleibt erhalten: $src"
     return 1
   fi
-  original="$(stat -c '%d:%i:%s:%y:%z' -- "$src")" || return 1
-  if ! ffmpeg -nostdin -hide_banner -loglevel error -xerror \
-      -i "$src" -map 0:a:0 -c:a flac -f flac "$tmp" ||
-     [[ ! -s "$tmp" ]] ||
-     ! probe="$(probe_audio_file "$tmp" -select_streams a -count_packets \
-       -show_entries stream=codec_name,nb_read_packets -of csv=p=0)" ||
-     [[ ! "$probe" =~ ^flac,[1-9][0-9]*$ ]]; then
-    error "FLAC-Konvertierung oder Prüfung fehlgeschlagen, WAV bleibt erhalten: $src"
+  if ! source_spec="$(probe_audio_file "$src" -select_streams a \
+      -show_entries stream=sample_fmt,sample_rate,channels -of csv=p=0)" ||
+     [[ ! "$source_spec" =~ ^(u8p?|s16p?|s32p?|s64p?|fltp?|dblp?),([1-9][0-9]*,[1-9][0-9]*)$ ]]; then
+    error "WAV-Audioformat nicht eindeutig, WAV bleibt erhalten: $src"
     return 1
   fi
-  if ! mv -nT -- "$tmp" "$dst" || [[ -e "$tmp" ]]; then
+  hash_codec=pcm_f64le
+  [[ "${BASH_REMATCH[1]}" != s64* ]] || hash_codec=pcm_s64le
+  format="${BASH_REMATCH[2]}"
+
+  if [[ ! -e "$dst" ]]; then
+    trap 'if [[ -n "$staging" ]]; then rm -rf -- "$staging" || exit 1; fi' EXIT
+    if ! staging="$(mktemp -d -- "$OUTPUT/.trackrec-stem.XXXXXXXX")"; then
+      error "Temporäres FLAC-Ziel konnte nicht angelegt werden, WAV bleibt erhalten: $src"
+      return 1
+    fi
+    archive="$staging/archive"
+    if ! ffmpeg -nostdin -v error -xerror -i "$src" -map 0:a:0 -c:a flac -f flac "$archive"; then
+      error "FLAC-Konvertierung fehlgeschlagen, WAV bleibt erhalten: $src"
+      return 1
+    fi
+  fi
+
+  if [[ ! -f "$archive" || ! -s "$archive" ]] ||
+     ! verified="$(stat -c '%d:%i:%s:%y' -- "$archive")" ||
+     ! probe="$(probe_audio_file "$archive" -select_streams a -count_packets \
+       -show_entries stream=codec_name,sample_rate,channels,nb_read_packets -of csv=p=0)" ||
+     [[ ! "$probe" =~ ^flac,${format},[1-9][0-9]*$ ]] ||
+     ! source_hash="$(audio_hash "$src" "$hash_codec")" ||
+     ! archive_hash="$(audio_hash "$archive" "$hash_codec")" ||
+     [[ ! "$source_hash" =~ ^SHA256=[[:xdigit:]]{64}$ ]]; then
+    error "FLAC-Prüfung fehlgeschlagen, WAV bleibt erhalten: $src"
+    return 1
+  fi
+  if [[ "$source_hash" != "$archive_hash" ]]; then
+    if [[ -z "$staging" ]]; then
+      error "Vorhandene FLAC hat andere Audiosamples, WAV bleibt erhalten: $dst"
+      return 1
+    fi
+    echo "[KEEP] Konvertierung ändert Audiosamples, WAV bleibt erhalten: $src"
+    return 0
+  fi
+  if [[ -n "$staging" ]] && { ! mv -nT -- "$archive" "$dst" || [[ -e "$archive" ]]; }; then
     error "FLAC konnte nicht ohne Überschreiben abgelegt werden, WAV bleibt erhalten: $src"
     return 1
   fi
-  if ! current="$(stat -c '%d:%i:%s:%y:%z' -- "$src")" || [[ "$current" != "$original" ]]; then
-    error "WAV wurde während der Konvertierung geändert und bleibt erhalten: $src"
+  if [[ -L "$src" || -L "$dst" ]] ||
+     ! current="$(stat -c '%d:%i:%s:%y:%z' -- "$src")" || [[ "$current" != "$original" ]] ||
+     ! current="$(stat -c '%d:%i:%s:%y' -- "$dst")" || [[ "$current" != "$verified" ]]; then
+    error "WAV oder FLAC wurde während der Archivierung geändert, WAV bleibt erhalten: $src"
     return 1
   fi
   if ! rm -- "$src"; then
     error "WAV konnte nach der FLAC-Konvertierung nicht entfernt werden: $src"
     return 1
   fi
-}
+)
 
 process_stem() (
   local file="$1" out="$2" previous="$3"
@@ -564,9 +609,6 @@ process_stem() (
     return 1
   fi
 
-  if [[ "${file,,}" == *.wav && "$KEEP_WAV" -eq 0 ]]; then
-    archive_wav "$file" "$OUTPUT/${name%.*}.flac" "$staging/archive" || return 1
-  fi
 )
 
 declare -A target_counts=()
@@ -579,6 +621,7 @@ done
 ok=0
 skipped=0
 fail=0
+separator_ready=0
 for file in "${files[@]}"; do
   name="${file##*/}"
   target="${name%.*}.stem.mp4"
@@ -598,6 +641,11 @@ for file in "${files[@]}"; do
     fi
     if validate_stem_file "$out"; then
       echo "[SKIP] Gültige Stem-Datei existiert bereits: $out"
+      if [[ "${file,,}" == *.wav && "$KEEP_WAV" -eq 0 ]] &&
+         ! archive_wav "$file" "$OUTPUT/${name%.*}.flac"; then
+        fail=$((fail + 1))
+        continue
+      fi
       skipped=$((skipped + 1))
       continue
     elif [[ "$?" -ne 1 ]]; then
@@ -607,7 +655,13 @@ for file in "${files[@]}"; do
     fi
   fi
 
-  if process_stem "$file" "$out" "$previous"; then
+  if [[ "$separator_ready" -eq 0 ]]; then
+    prepare_separator
+    separator_ready=1
+  fi
+  if process_stem "$file" "$out" "$previous" &&
+     { [[ "${file,,}" != *.wav || "$KEEP_WAV" -ne 0 ]] ||
+       archive_wav "$file" "$OUTPUT/${name%.*}.flac"; }; then
     echo "[OK] $name"
     ok=$((ok + 1))
   else

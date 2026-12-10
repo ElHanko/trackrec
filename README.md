@@ -111,11 +111,13 @@ and ownership and refuses symlink inputs.
 The stem batch keeps existing results if the probe fails and reports an error.
 A result that fails a completed probe is replaced only after its replacement
 passes validation. Inputs that share a stem target are reported as collisions.
-With the default `KEEP_WAV=0`, a WAV is removed after a FLAC archive is validated
-and published. Conversion can quantize floating-point WAV samples. Set
-`KEEP_WAV=1` to keep the WAV. If archiving fails after publishing a stem, the
-WAV is retained and the batch reports failure. Subsequent stem runs skip a
-valid existing stem.
+With the default `KEEP_WAV=0`, a WAV is removed only after a published FLAC is
+verified to have the same decoded samples, sample rate and channel count.
+WAV files that would be quantized, such as many floating-point WAVs, are kept.
+Set `KEEP_WAV=1` to keep all WAVs. If archiving fails, rerun the batch to retry
+it without regenerating valid stems. An existing FLAC can complete the retry
+if it passes the same audio comparison. A conflicting FLAC is kept alongside
+the WAV and reported as an error.
 
 # Regression tests
 

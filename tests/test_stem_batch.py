@@ -1,5 +1,6 @@
 import json
 import shutil
+import struct
 import unittest
 
 from support import CommandTest, FFMPEG, FFPROBE, ROOT
@@ -236,7 +237,9 @@ class StemBatchTest(CommandTest):
                 original = source.read_bytes()
                 archive = self.output / f"{failure}.flac"
                 if failure == "existing-archive":
-                    shutil.copyfile(self.component, archive)
+                    self.command(FFMPEG, "-v", "error", "-f", "lavfi", "-i",
+                                 "sine=frequency=880:duration=2", archive, check=True)
+                    existing = archive.read_bytes()
                 self.env["TEST_DOCKER_FAILURE"] = failure
                 stub = self.stub("ffmpeg", 'printf partial > "${@: -1}"; exit 7') if failure == "ffmpeg" else None
                 try:
@@ -245,10 +248,75 @@ class StemBatchTest(CommandTest):
                     self.assertIn("WAV bleibt erhalten", result.stderr)
                     self.assertEqual(source.read_bytes(), original)
                     if failure == "existing-archive":
-                        self.assertEqual(archive.read_bytes(), self.component.read_bytes())
+                        self.assertEqual(archive.read_bytes(), existing)
                     else:
                         self.assertFalse(archive.exists())
                     self.assert_no_temporary_outputs()
                 finally:
                     if stub:
                         stub.unlink()
+
+    def test_float_wav_is_kept_when_conversion_changes_samples(self):
+        source = self.input / "float.wav"
+        self.command(
+            FFMPEG, "-v", "error", "-f", "lavfi", "-i",
+            "aevalsrc=0.1*sin(1000*t):s=44100:d=2", "-c:a", "pcm_f32le", source,
+            check=True,
+        )
+        original = source.read_bytes()
+        result = self.stems()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ändert Audiosamples", result.stdout)
+        self.assertEqual(source.read_bytes(), original)
+        self.assertFalse((self.output / "float.flac").exists())
+        self.assertTrue((self.output / "float.stem.mp4").is_file())
+        self.assert_no_temporary_outputs()
+
+    def test_integer_wav_is_kept_when_float_hashing_would_hide_quantization(self):
+        source = self.input / "64-bit.wav"
+        # A low bit in a large signed sample disappears in Float64. Construct
+        # the PCM WAV directly since FFmpeg has no raw s64le input muxer.
+        payload = struct.pack("<q", (1 << 61) + 1) * 88200
+        original = (b"RIFF" + struct.pack("<I", 36 + len(payload)) + b"WAVEfmt "
+                    + struct.pack("<IHHIIHH", 16, 1, 1, 44100, 352800, 8, 64)
+                    + b"data" + struct.pack("<I", len(payload)) + payload)
+        source.write_bytes(original)
+        result = self.stems()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(source.read_bytes(), original)
+        self.assertFalse((self.output / "64-bit.flac").exists())
+
+    def test_archiving_can_resume_with_a_valid_stem_without_a_gpu_run(self):
+        source = self.audio(self.input / "resume.wav")
+        for failure in ("wav-probe", ""):
+            self.env["TEST_DOCKER_FAILURE"] = failure
+            result = self.stems()
+            self.assertEqual(result.returncode, 1 if failure else 0, result.stderr)
+            self.assertEqual(source.exists(), bool(failure))
+            if failure:
+                stem = self.output / "resume.stem.mp4"
+                inode = stem.stat().st_ino
+                self.calls_file.unlink()
+        self.assertEqual(stem.stat().st_ino, inode)
+        self.assertTrue((self.output / "resume.flac").is_file())
+        self.assertTrue(all("--entrypoint" in call and "ffprobe" in call
+                            for call in self.docker_calls() if call[0] == "run"))
+
+    def test_resume_reuses_an_identical_archive_if_source_removal_failed(self):
+        source = self.audio(self.input / "resume.wav")
+        self.env["WAV_TO_KEEP"] = str(source)
+        stub = self.stub("rm", '[[ "${@: -1}" == "$WAV_TO_KEEP" ]] && exit 7\nexec /usr/bin/rm "$@"')
+        first = self.stems()
+        self.assertEqual(first.returncode, 1, first.stderr)
+        self.assertTrue(source.is_file())
+        archive = self.output / "resume.flac"
+        original = archive.read_bytes()
+        archive_inode = archive.stat().st_ino
+        stub.unlink()
+        self.calls_file.unlink()
+        result = self.stems()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(source.exists())
+        self.assertEqual(archive.read_bytes(), original)
+        self.assertEqual(archive.stat().st_ino, archive_inode)
+        self.assertFalse(any("create" in call for call in self.docker_calls()))
