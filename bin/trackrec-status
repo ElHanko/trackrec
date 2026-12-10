@@ -335,7 +335,7 @@ render_human() {
   if [[ -f "$MAP_FILE" ]]; then
     echo "moved-streams map:"
     if [[ -s "$MAP_FILE" ]]; then
-      while IFS=$'\t' read -r sid orig; do
+      while IFS=$'\t' read -r sid orig _; do
         [[ -z "$sid" ]] && continue
         echo "  sink-input #$sid -> orig sink id $orig"
       done < "$MAP_FILE"
@@ -395,7 +395,7 @@ render_json() {
   if [[ -n "$map_lines" ]]; then
     moved_json="["
     local first=1
-    while IFS=$'\t' read -r sid orig; do
+    while IFS=$'\t' read -r sid orig _; do
       [[ -z "$sid" ]] && continue
       [[ $first -eq 0 ]] && moved_json+=","
       first=0

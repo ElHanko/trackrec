@@ -96,7 +96,7 @@ if [[ "$AUTOSKIP" -eq 1 && "$DEDUPE" -ne 1 ]]; then
 fi
 
 # ---- Checks ----
-for cmd in pactl awk sed grep tr head mkdir rm kill wait sleep; do
+for cmd in pactl ffmpeg awk sed grep tr head mkdir rm kill wait sleep; do
   command -v "$cmd" >/dev/null 2>&1 || { echo "Missing command: $cmd"; exit 3; }
 done
 
@@ -115,6 +115,8 @@ mkdir -p "$STATE_DIR"
 : > "$SEEN_FILE"
 
 cleanup() {
+  local default_sink=""
+  local -a volume_values
   set +e
 
   if [[ -n "${RECORDER_PID:-}" ]] && kill -0 "$RECORDER_PID" 2>/dev/null; then
@@ -130,8 +132,17 @@ cleanup() {
   fi
 
   if [[ -s "$MAP_FILE" ]]; then
-    while IFS=$'\t' read -r sid orig_sink; do
-      pactl move-sink-input "$sid" "$orig_sink" >/dev/null 2>&1 || true
+    while IFS=$'\t' read -r sid orig_sink orig_volume; do
+      if ! pactl move-sink-input "$sid" "$orig_sink" >/dev/null 2>&1; then
+        default_sink="$(pactl get-default-sink 2>/dev/null \
+          || pactl info 2>/dev/null | sed -n 's/^Default Sink: //p' | head -n1 \
+          || true)"
+        [[ -n "$default_sink" ]] && pactl move-sink-input "$sid" "$default_sink" >/dev/null 2>&1 || true
+      fi
+      if [[ -n "$orig_volume" ]]; then
+        read -r -a volume_values <<< "$orig_volume"
+        pactl set-sink-input-volume "$sid" "${volume_values[@]}" >/dev/null 2>&1 || true
+      fi
     done < "$MAP_FILE"
   fi
 
@@ -146,7 +157,7 @@ trap 'exit 143' TERM
 pat_lc="$(echo "$pattern" | tr '[:upper:]' '[:lower:]')"
 
 match_and_move_new_streams() {
-  local ids id block orig_sink app bin media hay
+  local ids id block orig_sink orig_volume app bin media hay
 
   [[ -d "$STATE_DIR" ]] || return 0
   [[ -e "$SEEN_FILE" ]] || return 0
@@ -164,7 +175,7 @@ match_and_move_new_streams() {
       continue
     fi
 
-    block="$(pactl list sink-inputs | sed -n "/Sink Input #$id\b/,/^$/p")"
+    block="$(LC_ALL=C pactl list sink-inputs | sed -n "/Sink Input #$id\b/,/^$/p")"
     orig_sink="$(echo "$block" | sed -n 's/^[[:space:]]*Sink: \([0-9]\+\).*/\1/p' | head -n1)"
     [[ -z "$orig_sink" ]] && { [[ -e "$SEEN_FILE" ]] && echo "$id" >> "$SEEN_FILE"; continue; }
 
@@ -175,9 +186,22 @@ match_and_move_new_streams() {
     hay="$(printf "%s\n%s\n%s\n" "$app" "$bin" "$media" | tr '[:upper:]' '[:lower:]')"
 
     if echo "$hay" | grep -qF "$pat_lc"; then
+      orig_volume=""
+      if [[ "$FORCE_VOLUME" -eq 1 ]]; then
+        orig_volume="$(echo "$block" | awk '/^[[:space:]]*Volume:/ {
+          for (i = 1; i < NF; i++) {
+            if ($i ~ /^[0-9]+$/ && $(i+1) == "/") {
+              printf "%s%s", sep, $i
+              sep = " "
+            }
+          }
+          print ""
+          exit
+        }')"
+      fi
       if pactl move-sink-input "$id" rec >/dev/null 2>&1; then
-        [[ "$FORCE_VOLUME" -eq 1 ]] && pactl set-sink-input-volume "$id" 100% >/dev/null 2>&1 || true
-        [[ -e "$MAP_FILE" ]] && printf "%s\t%s\n" "$id" "$orig_sink" >> "$MAP_FILE"
+        [[ -e "$MAP_FILE" ]] && printf "%s\t%s\t%s\n" "$id" "$orig_sink" "$orig_volume" >> "$MAP_FILE"
+        [[ -n "$orig_volume" ]] && pactl set-sink-input-volume "$id" 100% >/dev/null 2>&1 || true
       else
         echo "Warning: failed to move sink-input #$id to rec" >&2
       fi

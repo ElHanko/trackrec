@@ -56,13 +56,15 @@ restore_streams() {
   local default_sink=""
   local stream_id=""
   local original_sink=""
+  local original_volume=""
+  local -a volume_values
   local target_sink=""
 
   [[ -s "$map_file" ]] || return 0
 
   default_sink="$(get_default_sink || true)"
 
-  while IFS=$'\t' read -r stream_id original_sink; do
+  while IFS=$'\t' read -r stream_id original_sink original_volume; do
     [[ "$stream_id" =~ ^[0-9]+$ ]] || continue
     stream_exists "$stream_id" || continue
 
@@ -80,6 +82,10 @@ restore_streams() {
       echo "Restored stream #$stream_id -> $target_sink"
     else
       echo "Warning: failed to restore stream #$stream_id -> $target_sink" >&2
+    fi
+    if [[ -n "$original_volume" ]]; then
+      read -r -a volume_values <<< "$original_volume"
+      pactl set-sink-input-volume "$stream_id" "${volume_values[@]}" >/dev/null 2>&1 || true
     fi
   done < "$map_file"
 }
