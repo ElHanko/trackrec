@@ -1,8 +1,10 @@
 import json
 from pathlib import Path
+from shlex import quote
+import subprocess
 import time
 
-from support import FFMPEG, FFPROBE
+from support import FFPROBE
 from test_session import SessionFixture
 
 
@@ -44,6 +46,16 @@ class TrackBoundaryTest(SessionFixture):
         audio = self.audio(self.scratch / "capture.flac")
         self.env.update(AUDIO_ENCODER="file-on-stop", AUDIO_CAPTURE_FLAC=str(audio))
         return audio
+
+    def hold_probe(self):
+        release = self.scratch / "release-probe"
+        started = self.scratch / "probe-started"
+        self.stub("ffprobe", f"""
+touch {quote(str(started))}
+while [[ ! -e {quote(str(release))} ]]; do sleep 0.02; done
+exec {quote(FFPROBE)} "$@"
+""")
+        return started, release
 
     def index_fixture(self, source, *numbers):
         verified = self.input / "verified.flac"
@@ -190,3 +202,69 @@ class TrackBoundaryTest(SessionFixture):
         self.assertEqual(self.stop().returncode, 0)
         self.assertEqual(runner.wait(timeout=3), 0)
         self.assertFalse((self.scratch / "next-calls").exists())
+
+    def test_next_capture_starts_while_probe_is_pending_and_stop_drains_both(self):
+        probe_started, release = self.hold_probe()
+        self.set_track(1, announce=False)
+        runner = self.start()
+        first = self.wait_for_audio()
+        self.notify({"Metadata": self.metadata(2, **{"xesam:title": "Track 1"})})
+        self.until(probe_started.exists)
+        second = self.track_started(2)
+        self.assertNotEqual(first["ENCODER"]["pid"], second["ENCODER"]["pid"])
+        self.assertFalse(Path(f"/proc/{first['ENCODER']['pid']}").exists())
+        self.assertEqual(second["FINALIZING"], 1)
+        self.assertFalse(list(self.input.glob("*.flac")))
+        partial = Path(second["FILE"])
+        self.until(lambda: partial.stat().st_size > 9000)
+
+        stop = subprocess.Popen([self.trackrec, "stop"], cwd=self.scratch, env=self.env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self.cleanup_process, stop)
+        self.until(lambda: self.load(self.session)["phase"] == "stopping")
+        self.assertIsNone(stop.poll())
+        release.touch()
+        _, error = stop.communicate(timeout=10)
+        self.assertEqual(stop.returncode, 0, error)
+        self.assertEqual(runner.wait(timeout=3), 0)
+        self.wait_state(FINALIZING=0, LAST_END_REASON="stop", LAST_RESULT="PARTIAL")
+        self.assertEqual({path.name for path in self.input.glob("*.flac")},
+                         {"Fixture - Track 1.flac", "Fixture - Track 1 (2).flac"})
+        self.assertFalse(list(self.input.glob("*.part")))
+        self.assert_restored()
+
+    def test_capture_backlog_is_bounded_and_resumes_with_current_metadata(self):
+        self.prepared_capture()
+        probe_started, release = self.hold_probe()
+        self.set_track(1, announce=False)
+        runner = self.start()
+        self.track_started(1)
+        self.set_track(2)
+        self.until(probe_started.exists)
+        self.track_started(2)
+        self.set_track(3)
+        self.wait_state(STATE="waiting_finalization", FINALIZING=2, FILE="")
+        self.set_track(4)
+        release.touch()
+        self.track_started(4)
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(runner.wait(timeout=3), 0)
+        self.assertEqual({path.name for path in self.input.glob("*.flac")},
+                         {"Fixture - Track 1.flac", "Fixture - Track 2.flac", "Fixture - Track 4.flac"})
+        self.assertFalse(list(self.input.glob("*.part")))
+
+    def test_track_changes_during_encoder_close_use_the_latest_snapshot(self):
+        self.prepared_capture()
+        release = self.scratch / "encoder-release"
+        self.env["AUDIO_ENCODER_STOP_GATE"] = str(release)
+        self.set_track(1, announce=False)
+        runner = self.start()
+        self.track_started(1)
+        self.set_track(2)
+        self.until(release.with_suffix(".started").exists)
+        self.set_track(3)
+        release.touch()
+        self.track_started(3)
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(runner.wait(timeout=3), 0)
+        self.assertFalse((self.input / "Fixture - Track 2.flac").exists())

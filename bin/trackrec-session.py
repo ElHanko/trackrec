@@ -25,7 +25,7 @@ RECORDING_FIELDS = (
     "state", "artist", "title", "file", "started_at", "spotify_url",
     "last_result", "last_duration", "last_file", "last_spotify_url", "last_end_reason",
     "autoskip", "autoskip_delay", "autoskip_pending", "encoder_state", "encoder_exit_code",
-    "player_name", "player_owner", "player_pid",
+    "player_name", "player_owner", "player_pid", "finalizing", "finalization_error",
 )
 
 

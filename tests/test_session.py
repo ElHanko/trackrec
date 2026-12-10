@@ -202,6 +202,12 @@ import time
 mode = os.environ.get("AUDIO_ENCODER", "fixture")
 if mode == "file-on-stop":
     sys.stdin.buffer.read()
+    gate = os.environ.get("AUDIO_ENCODER_STOP_GATE")
+    if gate:
+        release = Path(gate)
+        release.with_suffix(".started").touch()
+        while not release.exists():
+            time.sleep(0.01)
     Path(sys.argv[-1]).write_bytes(Path(os.environ["AUDIO_CAPTURE_FLAC"]).read_bytes())
     raise SystemExit(0)
 if mode in ("failure", "hanging", "bad-success"):

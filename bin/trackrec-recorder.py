@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
 import math
@@ -33,6 +34,8 @@ EVENT_SETTLE_SECONDS = 0.04
 PLAY_EVENT_SETTLE_SECONDS = 0.12
 INDEX_RECORD = "# trackrec-complete-v1 "
 PLAYBACK_PROPERTIES = {"Metadata", "PlaybackStatus", "Rate"}
+MAX_PENDING_FINALIZATIONS = 2
+FINALIZATION_STOP_TIMEOUT = 10
 
 
 @dataclass(frozen=True)
@@ -51,6 +54,17 @@ class Capture:
     started_at: float
     metadata: dict
     covers_start: bool
+    end_reason: str = ""
+    stop_stage: str = ""
+    stop_deadline: float = 0.0
+
+
+@dataclass(frozen=True)
+class FinalizedFile:
+    result: str
+    duration: float
+    path: str
+    stamp: list[int] | None = None
 
 
 def sanitize(s: str) -> str:
@@ -134,6 +148,8 @@ class Recorder:
         self.audio_route = None
 
         self.capture = None
+        self.finalizer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="trackrec-finalize")
+        self.finalizing = []
         self.playback = None
         self.refresh_at = None
         self.seeked = False
@@ -151,6 +167,7 @@ class Recorder:
         self.status = {"SESSION_ID": os.environ.get("TRACKREC_SESSION_ID", "")}
         self._write_status(
             STATE="waiting_player", PLAYER_NAME=self.player_name, PLAYER_OWNER="", PLAYER_PID=0,
+            FINALIZING=0,
             AUTOSKIP=("1" if self.autoskip else "0"),
             AUTOSKIP_DELAY=str(self.autoskip_delay),
             AUTOSKIP_PENDING="0",
@@ -314,12 +331,13 @@ class Recorder:
         base = sanitize(base)
         ext = ".flac" if self.out_format == "flac" else ".mp3"
         path = os.path.join(self.out_dir, f"{base}{ext}")
-        if not os.path.lexists(path):
+        reserved = {capture.path for capture, _, _ in self.finalizing}
+        if path not in reserved and not os.path.lexists(path):
             return path
         i = 2
         while True:
             p = os.path.join(self.out_dir, f"{base} ({i}){ext}")
-            if not os.path.lexists(p):
+            if p not in reserved and not os.path.lexists(p):
                 return p
             i += 1
 
@@ -403,86 +421,125 @@ class Recorder:
             raise RuntimeError(f"Output changed during publication: {capture.path}")
         return published
 
-    def _finish_encoder(self, proc):
-        if proc.poll() is not None:
-            proc.stdin.close()
-            return "interrupted" if proc.returncode in (255, -signal.SIGINT, -signal.SIGTERM) else "exited"
-        try:
-            proc.communicate(input=b"q", timeout=3)
-            if proc.returncode == 0:
-                return "finished"
-            return "interrupted" if proc.returncode in (255, -signal.SIGINT, -signal.SIGTERM) else "exited"
-        except (OSError, subprocess.TimeoutExpired):
-            proc.terminate()
-        try:
-            proc.communicate(timeout=1)
-            return "interrupted"
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=1)
-            return "killed"
-
     def _finalize(self, reason):
         capture = self.capture
         if not capture:
             return
-
+        if capture.end_reason:
+            if reason in ("player_lost", "route_lost"):
+                capture.covers_start = False
+            return
+        if capture.proc.poll() is not None:
+            self.check_encoder()
+            return
+        capture.end_reason = reason
+        capture.stop_stage = "q"
+        capture.stop_deadline = time.monotonic() + 3
         self._write_status(STATE="finalizing", ENCODER_STATE="finalizing")
-        result = "ERROR"
-        termination = "error"
-        last_file = capture.partial_path
-        duration = 0.0
-        published = None
         try:
-            termination = self._finish_encoder(capture.proc)
-            duration = time.monotonic() - capture.started_at
+            # There is only one byte to send to this fresh stdin pipe.
+            capture.proc.stdin.write(b"q")
+            capture.proc.stdin.close()
+        except OSError:
+            capture.stop_stage = "q_failed"
+            capture.stop_deadline = time.monotonic()
+
+    def check_encoder(self):
+        capture = self.capture
+        if not capture:
+            return
+        proc = capture.proc
+        code = proc.poll()
+        now = time.monotonic()
+        if code is None:
+            if not capture.end_reason or now < capture.stop_deadline:
+                return
+            if capture.stop_stage in ("q", "q_failed"):
+                proc.terminate()
+                capture.stop_stage = "term"
+            elif capture.stop_stage == "term":
+                proc.kill()
+                capture.stop_stage = "kill"
+            elif capture.stop_stage == "kill":
+                print("Encoder did not exit after SIGKILL")
+                self._write_status(ENCODER_STATE="unreaped")
+                self.failed = True
+                capture.stop_deadline = float("inf")
+                return
+            capture.stop_deadline = now + 1
+            return
+
+        if not proc.stdin.closed:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        if code == 0 and capture.stop_stage == "q":
+            termination = "finished"
+        elif capture.stop_stage == "kill":
+            termination = "killed"
+        elif capture.stop_stage == "term" or code in (255, -signal.SIGINT, -signal.SIGTERM):
+            termination = "interrupted"
+        else:
+            termination = "exited"
+
+        # A new encoder may start only after poll() reaped this one. The
+        # file worker owns this capture's paths and never touches playback.
+        capture.end_reason = capture.end_reason or "encoder_exit"
+        future = self.finalizer.submit(self._finalize_file, capture, termination, now - capture.started_at)
+        self.finalizing.append((capture, termination, future))
+        self.capture = None
+        self.failed |= termination != "finished"
+        self._write_status(FILE="", STARTED_AT="", ENCODER=None, FINALIZING=len(self.finalizing),
+                           STATE="encoder_failed" if self.failed else "finalizing",
+                           ENCODER_STATE=termination, ENCODER_EXIT_CODE=str(code))
+        self.request_refresh(delay=0)
+
+    def _finalize_file(self, capture, termination, duration):
+        try:
             stamp = file_stamp(capture.partial_path)
             if not stamp:
                 raise RuntimeError("The temporary recording is unavailable")
             if stamp[2] == 0:
                 Path(capture.partial_path).unlink()
-                last_file = ""
-            else:
-                audio_seconds = self._audio_duration(capture.partial_path)
-                if file_stamp(capture.partial_path) != stamp:
-                    raise RuntimeError("The temporary recording changed during validation")
-                if audio_seconds is not None:
-                    duration = audio_seconds
-                if termination == "finished" and duration < self.min_seconds:
-                    Path(capture.partial_path).unlink()
-                    result = "DROP"
-                    last_file = ""
-                else:
-                    published = self._publish(capture, stamp)
-                    length = capture.metadata["length"]
-                    expected = length / 1_000_000 if length else 0
-                    complete = (termination == "finished" and reason in ("track_change", "player_stopped")
-                                and capture.covers_start and expected and audio_seconds is not None
-                                and abs(audio_seconds - expected) <= min(BOUNDARY_TOLERANCE, expected / 10))
-                    result = "KEEP" if complete else "PARTIAL"
-                    last_file = capture.path
+                return FinalizedFile("ERROR", duration, "")
+
+            audio_seconds = self._audio_duration(capture.partial_path)
+            if file_stamp(capture.partial_path) != stamp:
+                raise RuntimeError("The temporary recording changed during validation")
+            if audio_seconds is not None:
+                duration = audio_seconds
+            if termination == "finished" and duration < self.min_seconds:
+                Path(capture.partial_path).unlink()
+                return FinalizedFile("DROP", duration, "")
+
+            published = self._publish(capture, stamp)
+            length = capture.metadata["length"]
+            expected = length / 1_000_000 if length else 0
+            complete = (termination == "finished" and capture.end_reason in ("track_change", "player_stopped")
+                        and capture.covers_start and expected and audio_seconds is not None
+                        and abs(audio_seconds - expected) <= min(BOUNDARY_TOLERANCE, expected / 10))
+            return FinalizedFile("KEEP" if complete else "PARTIAL", duration, capture.path, published)
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
             print(f"Recording finalization failed: {exc}")
-        finally:
-            self.capture = None
+            return FinalizedFile("ERROR", duration, capture.partial_path)
 
-        print(f"{result} ({duration:.1f}s, {reason}, FFmpeg {termination}, exit {capture.proc.returncode}) -> "
-              f"{last_file or capture.path}")
-        if result == "KEEP" and self.dedupe:
-            self._append_index(duplicate_key(capture.metadata), capture.path, published)
-        self.failed |= result == "ERROR" or termination != "finished"
-
-        self._write_status(
-            STATE="encoder_failed" if self.failed else "idle",
-            FILE="", STARTED_AT="", ENCODER=None,
-            ENCODER_STATE=termination, ENCODER_EXIT_CODE=str(capture.proc.returncode),
-            LAST_RESULT=result, LAST_END_REASON=reason, LAST_DURATION=f"{duration:.1f}",
-            LAST_FILE=last_file or "",
-            LAST_SPOTIFY_URL=capture.metadata["url"],
-            AUTOSKIP=("1" if self.autoskip else "0"),
-            AUTOSKIP_DELAY=str(self.autoskip_delay),
-            AUTOSKIP_PENDING="0",
-        )
+    def collect_finalizations(self):
+        while self.finalizing and self.finalizing[0][2].done():
+            capture, termination, future = self.finalizing.pop(0)
+            result = future.result()
+            print(f"{result.result} ({result.duration:.1f}s, {capture.end_reason}, "
+                  f"FFmpeg {termination}, exit {capture.proc.returncode}) -> {result.path or capture.path}")
+            self.failed |= result.result == "ERROR"
+            if result.result == "KEEP" and self.dedupe:
+                self._append_index(duplicate_key(capture.metadata), capture.path, result.stamp)
+            self._write_status(FINALIZING=len(self.finalizing), LAST_RESULT=result.result,
+                               LAST_END_REASON=capture.end_reason, LAST_DURATION=f"{result.duration:.1f}",
+                               LAST_FILE=result.path, LAST_SPOTIFY_URL=capture.metadata["url"])
+            if self.failed and self.capture is None:
+                self._write_status(STATE="encoder_failed")
+            elif self.status["STATE"] == "waiting_finalization":
+                self.request_refresh(delay=0)
 
     def _start(self, playback):
         if self.stopping:
@@ -579,6 +636,9 @@ class Recorder:
             return
         if self.autoskip_source is not None:
             self._clear_autoskip()
+        if len(self.finalizing) >= MAX_PENDING_FINALIZATIONS:
+            self._write_status(STATE="waiting_finalization")
+            return
         self._start(playback)
 
     def request_refresh(self, delay=EVENT_SETTLE_SECONDS):
@@ -621,6 +681,8 @@ class Recorder:
                 self.autoskip_attempted = True
 
         if self.capture:
+            if self.capture.end_reason:
+                return
             if interrupted and playback.status == "Playing":
                 self.capture.covers_start = False
             if seeked:
@@ -639,9 +701,6 @@ class Recorder:
                     self.capture.covers_start = False
                 return
             self._finalize(reason)
-            # Closing the encoder can take time. Consult the current player
-            # state before starting another capture.
-            self.request_refresh(delay=0)
             return
 
         if playback.status == "Playing":
@@ -650,12 +709,24 @@ class Recorder:
             self._write_status(STATE="paused" if playback.status == "Paused" else "idle")
 
     def shutdown(self):
+        self.stopping = True
         self._clear_autoskip()
         self._finalize("stop")
-
-    def check_encoder(self):
-        if self.capture is not None and self.capture.proc.poll() is not None:
-            self._finalize("encoder_exit")
+        deadline = time.monotonic() + FINALIZATION_STOP_TIMEOUT
+        try:
+            while self.capture or self.finalizing:
+                self.check_encoder()
+                self.collect_finalizations()
+                if not self.capture and not self.finalizing:
+                    break
+                if time.monotonic() >= deadline:
+                    print("Recorder finalization timed out. Check the remaining .part files.")
+                    self._write_status(FINALIZATION_ERROR="shutdown timed out")
+                    self.failed = True
+                    break
+                time.sleep(0.025)
+        finally:
+            self.finalizer.shutdown(wait=not self.finalizing, cancel_futures=True)
 
 
 def main():
@@ -711,6 +782,7 @@ def main():
     def check_runtime():
         if not stopping and not r.failed:
             r.check_encoder()
+            r.collect_finalizations()
             if not r.failed:
                 r.check_player()
         if stopping or r.failed:
