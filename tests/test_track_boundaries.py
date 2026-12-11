@@ -4,7 +4,7 @@ from shlex import quote
 import subprocess
 import time
 
-from support import FFPROBE
+from support import FFMPEG, FFPROBE
 from test_session import SessionFixture
 
 
@@ -171,6 +171,27 @@ exec {quote(FFPROBE)} "$@"
         self.assertEqual(self.stop().returncode, 0)
         self.assertEqual(recover.wait(timeout=3), 0)
         self.assertEqual(complete.read_bytes(), b"damaged after recording")
+
+    def test_decoded_duration_tolerates_small_gaps_and_rejects_larger_ones(self):
+        source = self.prepared_capture()
+        for number, (seconds, expected) in enumerate((("1.85", "KEEP"), ("1.55", "PARTIAL")), 1):
+            with self.subTest(seconds=seconds):
+                cut = self.scratch / f"cut-{number}.flac"
+                self.command(FFMPEG, "-v", "error", "-i", source, "-t", seconds, cut, check=True)
+                self.env["AUDIO_CAPTURE_FILE"] = str(cut)
+                self.set_track(number, announce=False)
+                runner = self.start()
+                self.track_started(number)
+                self.notify({"PlaybackStatus": "Stopped"})
+                result = self.wait_state(LAST_END_REASON="player_stopped", LAST_SPOTIFY_URL=f"fixture:track:{number}")
+                self.assertEqual(result["LAST_RESULT"], expected)
+                self.assert_playable(Path(result["LAST_FILE"]))
+                self.assertEqual(self.stop().returncode, 0)
+                self.assertEqual(runner.wait(timeout=3), 0)
+
+        indexed = (self.input / ".spotify_index").read_text().splitlines()
+        self.assertIn("fixture:track:1", indexed)
+        self.assertNotIn("fixture:track:2", indexed)
 
     def test_truncated_flac_with_intact_frames_does_not_count_as_complete(self):
         source = self.prepared_capture()

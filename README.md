@@ -14,7 +14,7 @@ PipeWire • MPRIS • CLI-first • FLAC/MP3
 
 - Dedicated recording sink (`rec`) – no desktop/system sounds in captures
 - Optional loopback for monitoring (listen on/off)
-- Track-accurate start/stop via MPRIS
+- Per-track recording via MPRIS
 - FLAC or MP3 output
 - Automatic tagging from metadata
 - Duplicate protection
@@ -78,7 +78,8 @@ and channel volumes. A failed restoration remains in the session journal.
 Run `trackrec stop` again to retry it. A new recording can start after recovery
 has finished. Sinks and loopbacks created by the session are released, while
 existing ones are reused. Stop requests are bounded and report an unconfirmed
-shutdown or cleanup as a failure.
+shutdown or cleanup as a failure. TrackRec reads module IDs from
+`pactl list short modules` for cleanup and status.
 
 Active recordings use temporary `.part` names so post-processing sees only
 published audio files. The next encoder starts after the previous one exits.
@@ -113,9 +114,11 @@ decoded duration matches the MPRIS length within 250 ms or 10 percent of the
 length, whichever is smaller. Mid-track starts, pause and seek segments,
 TrackRec stops and player losses are partial. Unknown position or length also
 prevents a completeness decision. Track boundaries depend on the accuracy and
-timing of the player's events. The minimum-duration threshold still applies
-to normal encoder exits. Readable results from abnormal exits are kept as
-partial, even below that threshold.
+timing of the player's events. This check is intended for duplicate protection
+and accepts small timing differences. Decoded duration includes silence, so
+padding can hide missing audio. A file that decodes cleanly but is substantially
+shorter than the MPRIS length is kept as partial if it meets the minimum duration.
+Readable results from abnormal exits are kept as partial, even below that threshold.
 
 Duplicate detection uses URL, length, artist and title and requires an unchanged
 file previously validated as complete. TrackRec appends verification records
@@ -202,13 +205,14 @@ Play locally generated test tones and write recordings into a directory made
 with `mktemp -d /tmp/trackrec-qualification.XXXXXXXX`. Use the source checkout
 and a test configuration. Capture the initial sink, loopback and per-channel
 volume for the test stream with `pactl -f json list sink-inputs` and
-`pactl -f json list modules`.
+`pactl list short modules`.
 
 1. Start `trackrec run` with the test player's stream pattern and MPRIS name,
    the temporary output directory and `--min-seconds 0`. Verify that only
    the intended stream moves to `rec`, the status shows a live encoder, and
    the active file has the `.part` suffix. Try a second start and verify that
-   it is rejected.
+   it is rejected. With `--listen`, verify that `trackrec status --json`
+   includes the numeric loopback ID as a string.
 2. Stop from another terminal with `trackrec stop`. Check the exit code,
    decode the published FLAC with FFmpeg using `-xerror` and confirm that
    the saved stream routing and channel volumes were restored. Verify that
@@ -247,6 +251,23 @@ In three isolated runs per version with real FFmpeg, simulated MPRIS and a
 the next encoder fell from 1.36 to 0.57 seconds. In the revised runs, the
 previous validation was still pending when the next encoder started. Use the
 reference comparison to quantify the PipeWire audio gap during desktop qualification.
+
+### Observed recording limits
+
+In isolated tests with VLC 3.0.24, PipeWire 1.6.12 and 48 kHz FLAC, six natural
+and manual transitions in 12-second synthetic tracks had gaps of 136 to 309 ms
+with the default Pulse capture buffer. Some of the next track's audio appeared
+in the preceding file. The next recording also began with 1,024 zero samples
+where the continuous reference contained signal. A 20 ms Pulse buffer reduced
+the initial zero block to 512 samples. The gaps varied across transitions and
+one manual skip was 109 ms longer. TrackRec uses the default capture buffer.
+
+A separate six-second recording qualified for duplicate protection with 192 ms
+of signal missing relative to the monitor reference. The decoded duration and
+playback position met the completeness checks. In an earlier stress test with
+420 ms tracks and a 2.2-second probe delay, the finalization queue reached its
+limit and some titles lacked their own files. These measurements used virtual
+sinks and synthetic local files. Player behavior and routing affect the result.
 
 ---
 
