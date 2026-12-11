@@ -2,13 +2,17 @@
 
 from dataclasses import dataclass, field
 from datetime import date
+from email.utils import parsedate_to_datetime
 import json
 import math
+import os
+from pathlib import Path
 import re
+import time
 from typing import Literal, Mapping, Protocol
 
 from trackrec_identity import SOURCE_URL_TAG, SPOTIFY_URL_TAG, spotify_track_id
-from trackrec_tags import AudioTags, Cover, TEXT_FIELDS
+from trackrec_tags import AudioTags, Cover, FORMATS, TEXT_FIELDS
 
 
 PROVENANCE_TAG = "TRACKREC_METADATA"
@@ -30,6 +34,7 @@ class TrackMatch:
     # Omitted fields are unknown. None marks a field explicitly unavailable.
     fields: Mapping[str, TagValue | None] = field(default_factory=dict)
     details: Mapping[str, object] = field(default_factory=dict)
+    field_sources: Mapping[str, str] = field(default_factory=dict)
 
 
 class MetadataProvider(Protocol):
@@ -56,6 +61,35 @@ class RateLimited(TemporaryProviderError):
     def __init__(self, retry_after: float):
         self.retry_after = retry_after
         super().__init__(f"provider rate limit (retry after {retry_after:.1f}s)")
+
+
+def retry_delay(header, fallback):
+    if not header:
+        return fallback
+    try:
+        delay = float(header)
+    except ValueError:
+        try:
+            delay = parsedate_to_datetime(header).timestamp() - time.time()
+        except (ValueError, TypeError, OverflowError):
+            return fallback
+    return max(0.0, delay) if math.isfinite(delay) else fallback
+
+
+def audio_paths(paths):
+    def report_error(exc):
+        raise exc
+
+    for path in map(Path, paths):
+        if path.is_dir() and not path.is_symlink():
+            for parent, directories, files in os.walk(path, onerror=report_error):
+                directories[:] = sorted(name for name in directories if name != ".stem-work")
+                for name in sorted(files):
+                    candidate = Path(parent) / name
+                    if candidate.suffix.lower() in FORMATS and not candidate.is_symlink() and candidate.is_file():
+                        yield candidate
+        elif path.suffix.lower() in FORMATS and path.is_file():
+            yield path
 
 
 def release_date(value: str) -> str:
@@ -161,7 +195,6 @@ class MetadataFile:
         if not re.fullmatch(r"[a-z][a-z0-9_]*", provider):
             raise ValueError("invalid metadata provider name")
 
-        source = [provider, match.identifier]
         unavailable = self.unavailable(provider, match.identifier)
         changes = {}
         for key in sorted(requested & match.fields.keys()):
@@ -195,7 +228,8 @@ class MetadataFile:
             dates = self.tags.values("date")
             if "date" in changes or any(len(value) > 4 for value in dates):
                 changes.pop("year", None)
-        fields = {**self.written, **dict.fromkeys(changes, source)}
+        fields = {**self.written, **{key: [provider, match.field_sources.get(key, match.identifier)]
+                                   for key in changes}}
         if self.tags.shared_date and "date" in changes:
             fields.pop("year", None)
         providers = self.providers

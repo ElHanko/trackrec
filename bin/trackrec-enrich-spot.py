@@ -3,13 +3,11 @@
 
 import argparse
 import base64
-from email.utils import parsedate_to_datetime
 from functools import lru_cache
 from http.client import IncompleteRead
 import json
 import math
 import os
-from pathlib import Path
 import sys
 import time
 from urllib.error import HTTPError, URLError
@@ -20,9 +18,8 @@ from mutagen import MutagenError
 from trackrec_identity import SPOTIFY_ID, SPOTIFY_URL_TAG, spotify_track_id
 from trackrec_metadata import (
     AuthenticationError, MetadataFile, MetadataProvider, ProviderError,
-    RateLimited, TemporaryProviderError, TrackMatch,
+    RateLimited, TemporaryProviderError, TrackMatch, audio_paths, retry_delay,
 )
-from trackrec_tags import FORMATS
 
 
 API = "https://api.spotify.com/v1"
@@ -57,19 +54,6 @@ class HttpStatusError(ProviderError):
 
 def eprint(message):
     print(message, file=sys.stderr)
-
-
-def retry_delay(header, fallback):
-    if not header:
-        return fallback
-    try:
-        delay = float(header)
-    except ValueError:
-        try:
-            delay = parsedate_to_datetime(header).timestamp() - time.time()
-        except (ValueError, TypeError, OverflowError):
-            return fallback
-    return max(0.0, delay) if math.isfinite(delay) else fallback
 
 
 def record(value):
@@ -321,22 +305,6 @@ def enrich(path, provider, requested, args):
         else:
             print("No changes.")
     return True
-
-
-def audio_paths(paths):
-    def report_error(exc):
-        raise exc
-
-    for path in map(Path, paths):
-        if path.is_dir() and not path.is_symlink():
-            for parent, directories, files in os.walk(path, onerror=report_error):
-                directories[:] = sorted(name for name in directories if name != ".stem-work")
-                for name in sorted(files):
-                    candidate = Path(parent) / name
-                    if candidate.suffix.lower() in FORMATS and not candidate.is_symlink() and candidate.is_file():
-                        yield candidate
-        elif path.suffix.lower() in FORMATS and path.is_file():
-            yield path
 
 
 def main():

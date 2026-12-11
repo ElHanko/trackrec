@@ -39,8 +39,14 @@ TEXT_FIELDS = {
     "discnumber": ("TPOS", "disk"),
     "genre": ("TCON", "\xa9gen"),
     "isrc": ("TSRC", FREEFORM + "ISRC"),
+    "label": ("TPUB", FREEFORM + "LABEL"),
+    "catalognumber": ("TXXX:CATALOGNUMBER", FREEFORM + "CATALOGNUMBER"),
     "bpm": ("TBPM", "tmpo"),
     "initialkey": ("TKEY", FREEFORM + "initialkey"),
+    "MUSICBRAINZ_TRACKID": ("UFID:http://musicbrainz.org", FREEFORM + "MusicBrainz Track Id"),
+    "MUSICBRAINZ_ALBUMID": ("TXXX:MusicBrainz Album Id", FREEFORM + "MusicBrainz Album Id"),
+    "MUSICBRAINZ_RELEASEGROUPID": ("TXXX:MusicBrainz Release Group Id", FREEFORM + "MusicBrainz Release Group Id"),
+    "MUSICBRAINZ_RELEASETRACKID": ("TXXX:MusicBrainz Release Track Id", FREEFORM + "MusicBrainz Release Track Id"),
 }
 
 
@@ -97,21 +103,26 @@ class AudioTags:
             return ()
         keys = TEXT_FIELDS.get(field)
         if self.kind is MP3:
-            if keys is None:
-                values = [value for frame in tags.getall("TXXX") if frame.desc.casefold() == field.casefold()
-                          for value in frame.text]
+            key = keys[0] if keys else "TXXX:" + field
+            if key.startswith(("TXXX:", "UFID:")):
+                descriptions = {field.casefold(), key.removeprefix("TXXX:").casefold()}
+                values = [value for frame in tags.getall("TXXX")
+                          if frame.desc.casefold() in descriptions for value in frame.text]
+                if key.startswith("UFID:") and key in tags:
+                    values.insert(0, tags[key].data.decode("ascii", "replace"))
             elif field in {"date", "year"} and self.id3_version == 3 and "TYER" in tags:
                 year = str(tags["TYER"].text[0])
                 day_month = str(tags["TDAT"].text[0]) if "TDAT" in tags else ""
                 values = [f"{year}-{day_month[2:]}-{day_month[:2]}" if len(day_month) == 4 else year]
             else:
-                frame = tags.get(keys[0])
+                frame = tags.get(key)
                 values = frame.text if frame else []
         elif self.kind is MP4:
             key = keys[1] if keys else FREEFORM + field
             if key.startswith(FREEFORM):
+                names = {key.casefold(), (FREEFORM + field).casefold()}
                 values = [bytes(value).decode("utf-8", "replace") for name, entries in tags.items()
-                          if name.casefold() == key.casefold() for value in entries
+                          if name.casefold() in names for value in entries
                           if value.dataformat in (AtomDataType.UTF8, AtomDataType.IMPLICIT)]
             else:
                 values = tags.get(key, [])
@@ -130,11 +141,16 @@ class AudioTags:
             tags = self.audio.tags
         keys = TEXT_FIELDS.get(field)
         if self.kind is MP3:
-            if keys is None:
+            key = keys[0] if keys else "TXXX:" + field
+            if key.startswith(("TXXX:", "UFID:")):
+                description = key.removeprefix("TXXX:")
                 for frame in tags.getall("TXXX"):
-                    if frame.desc.casefold() == field.casefold():
+                    if frame.desc.casefold() in {description.casefold(), field.casefold()}:
                         del tags[frame.HashKey]
-                tags.add(id3.TXXX(encoding=3, desc=field, text=list(values)))
+                if key.startswith("UFID:"):
+                    tags.add(id3.UFID(owner=key.removeprefix("UFID:"), data=values[0].encode("ascii")))
+                else:
+                    tags.add(id3.TXXX(encoding=3, desc=description, text=list(values)))
             elif field in {"date", "year"} and self.id3_version == 3:
                 parts = values[0].split("-")
                 tags.add(id3.TYER(encoding=3, text=[parts[0]]))
@@ -144,12 +160,13 @@ class AudioTags:
                     else:
                         tags.delall("TDAT")
             else:
-                tags.add(id3.Frames[keys[0]](encoding=3, text=list(values)))
+                tags.add(id3.Frames[key](encoding=3, text=list(values)))
         elif self.kind is MP4:
             key = keys[1] if keys else FREEFORM + field
             if key.startswith(FREEFORM):
+                names = {key.casefold(), (FREEFORM + field).casefold()}
                 for existing in list(tags):
-                    if existing.casefold() == key.casefold():
+                    if existing.casefold() in names:
                         del tags[existing]
                 tags[key] = [MP4FreeForm(value.encode("utf-8")) for value in values]
             elif key in {"trkn", "disk"}:
