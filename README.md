@@ -57,11 +57,15 @@ The TUI uses Textual from system Python or a usable checkout `.venv` in
 link mode. Install Textual in the environment you use for the TUI.
 The recording CLI can run without Textual.
 
-Use `./install.sh --with-enrich` to install optional enrichment. It requires
-Mutagen for system Python. Reinstalling without that option removes the
-enrichment tools and their launcher while preserving the configuration
-and credential file. `scripts/install-xfce-menu.sh` creates the optional XFCE
-entries for the commands available in that installation.
+Use `./install.sh --with-enrich` to install optional MusicBrainz enrichment.
+It requires Mutagen for system Python. On a fresh install the provider is
+unset and the TUI previews tag changes by default. Upgrades keep configured
+provider and write settings. Reinstalling without the option removes the
+MusicBrainz tools and launcher. Older Spotify entry points installed in the
+supported layouts are replaced with offline retirement notices in either
+mode. Existing `trackrec.conf` settings and any historical `.env` remain
+available. `scripts/install-xfce-menu.sh` creates the optional XFCE entries for
+the commands available in that installation.
 
 ---
 
@@ -166,7 +170,7 @@ other file edits.
 | trackrec status | status |
 | trackrec normalize | normalize |
 | trackrec stem | create stems |
-| trackrec enrich | metadata |
+| trackrec enrich | request metadata from a selected provider |
 | trackrec listen on/off | monitor |
 | trackrec uninstall | remove |
 
@@ -192,46 +196,73 @@ the job finishes. The TUI retains the ten most recent log messages.
 # Enrich (optional)
 
 ```
-trackrec enrich recordings/ --write
 trackrec enrich --provider musicbrainz recordings/ --dump
+trackrec enrich --provider musicbrainz recordings/ --write
 ```
 
-Install enrichment with `./install.sh --with-enrich`. TrackRec uses Spotify
-by default. Set `TRACKREC_ENRICH_PROVIDER=musicbrainz` in the TrackRec
-configuration to select MusicBrainz for the CLI and TUI. An explicit
-`--provider spotify` or `--provider musicbrainz` overrides that setting.
-Each invocation uses the selected provider.
+Install enrichment with `./install.sh --with-enrich`. MusicBrainz is the
+available optional provider. Choose it for a single CLI invocation with
+`--provider musicbrainz` or set `TRACKREC_ENRICH_PROVIDER=musicbrainz`
+to select it for CLI and TUI jobs. In the TUI use `c` to open configuration,
+edit the provider, save with `s`, then return to the main view and press `e`.
+A missing selection stops the request locally. A historical selection of
+`spotify` shows the retirement notice and ends the job. Enrichment runs on
+request and has no provider fallback.
 
-## Spotify
-
-Put `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` in the private
-`~/.config/trackrec/.env` file created by `--with-enrich`, or supply them
-through the environment. Populated values in that file override the
-environment. Empty template values leave the environment in effect.
-The compatibility flags can expose a credential in the invoking process's
-command line. They override the other inputs, and the wrapper passes
-credentials to the backend in its environment.
-
-`trackrec enrich` uses the Spotify adapter when selected. The adapter checks
-`TRACKREC_SOURCE_URL` and falls back to historical `SPOTIFY_URL` spellings
-when the neutral tag is absent. Accepted references use `spotify:track:<id>`
-or a supported `open.spotify.com` track path with a 22-character ID.
-The adapter checks that Spotify returns the same track ID before writing.
-
-The CLI previews by default. Use `--write` to apply the requested tags.
-The Spotify adapter retains its `SPOTIFY_*` tags and opt-in
-`--set-year`, `--set-date`, `--set-genre` and `--dj` fields.
+The CLI previews by default. A preview or `--dump` may issue MusicBrainz
+requests for the selected files. Use `--write` to apply tag changes.
 Existing nonempty tags are protected by default. `--force` permits replacing
 requested values for an exact match when the source provides those values.
-It also rechecks fields previously marked unavailable. `--dump` explicitly
-requests Spotify data even when the file's tags are complete. Directory scans
-process supported published audio and skip `.part` files and `.stem-work`.
+`--dump` requests metadata even when the file's tags are complete. Directory
+scans process supported published audio and skip `.part` files and `.stem-work`.
 
-The adapter requests credentials only when a file needs a lookup.
-`--max-retries` and `--sleep` control retries and pacing. A 401 triggers
-one token refresh. A rate limit with a wait longer than 60 seconds ends
-the run and reports the server's delay. Optional Spotify endpoints can
-return unavailable fields, including genres and audio features.
+## Spotify Web API retirement
+
+The Spotify Web API adapter was deprecated and disabled in Phase 7 on
+11 December 2026 in the development branch. The current CLI and TUI reject
+Spotify as an enrichment provider. The former direct backend commands are
+offline notices. The installer retires the known copies in
+`~/.local/lib/trackrec` and the old flat `~/.local/bin` layout, including
+`spotify_apply_tags.py`. If a separate old checkout or installation is in use,
+its operator needs to retire it separately. The unreleased historical
+`~/.local/bin/trackrec/` application directory blocks the new command at
+that path and needs to be moved out of the way before an upgrade.
+
+Spotify's revised developer terms and policy apply to existing developers
+from **7 January 2027**. The personal developer terms limit storage of API
+content to the immediate needs of an application or applicable legal
+requirements. The policy sets limits on applications and standalone
+metadata use, with attribution and link-back requirements. The terms also
+specify cessation of platform use and deletion of content obtained through
+the platform upon termination or a notice of discontinuance. This made a
+permanent local API-based tagger a poor fit for TrackRec.
+[Spotify announcement](https://developer.spotify.com/blog/2026-12-08-updates-to-spotify-for-developers) ·
+[Personal Developer Terms, sections IV and X](https://developer.spotify.com/personal/documentation/terms) ·
+[Personal Developer Policy, sections II and III](https://developer.spotify.com/personal/documentation/policy)
+
+The recorder uses the player's local MPRIS interface for playback state and
+base tags. This is separate from the Spotify Web API. Independently obtained
+metadata also has its own source and terms. Recording and reuse each require
+a separate assessment of the applicable rights and terms.
+Spotify's developer terms include restrictions on
+facilitating permanent copies of Spotify content.
+[Personal Developer Terms, section IV](https://developer.spotify.com/personal/documentation/terms)
+
+`TRACKREC_SOURCE_URL`, historical `SPOTIFY_URL` variants, existing index files
+and embedded metadata and covers remain readable. A source URL or a
+`.spotify_index` line can come from MPRIS and establishes recording identity.
+The other tags can have separate provenance. A Spotify field attribution in
+`TRACKREC_METADATA` is stronger evidence of former adapter use. Tags such as
+`SPOTIFY_TRACK_ID`, `SPOTIFY_LABEL` and `SPOTIFY_AF_*` can help identify likely
+historical API data. Canonical title, artist, genre and other tags may have
+been written by the recorder, an enrichment job or an external tagger. Older
+files and covers often lack enough provenance to resolve that distinction.
+
+Review obligations for already stored API data separately, including any
+deletion required on termination. Determine which credentials belong to
+retired TrackRec use before deciding how to revoke or remove them. The
+installer and commands leave existing `.env` files in place without reading
+them. The upgrade performs no cleanup of audio files, tags, covers or indexes.
 
 ## MusicBrainz
 
@@ -263,6 +294,18 @@ The existing `--set-genre` flag opts into community genres. MusicBrainz
 enrichment does not obtain BPM or keys. [MusicBrainz release model](https://musicbrainz.org/doc/Release) ·
 [Picard tag mappings](https://picard-docs.musicbrainz.org/en/latest/appendices/tag_mapping.html)
 
+In the 100-track DJ-library qualification, the adapter reported 24 exact
+recordings. Catalogue checks supported 17 recordings and one release.
+Default enrichment offered useful new fields for three files, including one
+of 45 files with base tags. Extended mixes, remasters and edition matching
+had limited coverage in this sample. Of 29 technical failures, 27 exhausted
+retries on HTTP 503 and two encountered HTTP 301 for existing IDs. The 503
+responses carried a retry delay. IP throttling and overall service load
+both remain possible explanations. The adapter keeps redirected IDs
+unresolved to preserve the direct identifier checks.
+[MusicBrainz rate limiting](https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting) ·
+[MusicBrainz merged identifiers](https://musicbrainz.org/doc/MusicBrainz_Identifier)
+
 The public MusicBrainz web service is free for non-commercial use.
 MetaBrainz offers plans for commercial access. Core catalogue data is CC0.
 Supplementary data, including the association of a genre with a recording,
@@ -290,7 +333,7 @@ field provenance in each format's native tag system.
 MP3 and M4A share the date slot between year and date. A later date request
 can refine the year previously saved by enrichment. Existing covers are
 preserved by default. An explicit cover replacement updates the front cover
-or the first MP4 cover. The Spotify adapter does not fetch artwork.
+or the first MP4 cover.
 Tag changes are applied to a temporary copy in the same directory and
 published after the stream opens successfully and the original's file stamp
 is rechecked. Writes require a writable regular file with one hard link.
@@ -312,8 +355,7 @@ records the source of each written field and explicitly unavailable fields
 for an evaluated ID. MusicBrainz also attributes fields written from an exact
 release or release track to that entity. Providers can distinguish
 authentication failures, temporary failures and rate limits with the shared
-exception types. Spotify implements lookup by track reference. MusicBrainz
-uses the same contract for lookup and search.
+exception types. MusicBrainz implements this contract for lookup and search.
 
 ---
 
