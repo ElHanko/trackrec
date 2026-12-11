@@ -35,6 +35,11 @@ Player → PipeWire → rec sink → ffmpeg → files
 
 # Installation
 
+The recording CLI needs Linux, Bash, GNU coreutils and findutils, system
+Python 3.10+ with `dbus-python` and PyGObject (GLib), `pactl` with JSON
+support, and FFmpeg and ffprobe. FFmpeg needs the Pulse input device and
+the encoder for the selected format. MP3 uses `libmp3lame`.
+
 ```
 git clone https://github.com/ElHanko/trackrec.git
 cd trackrec
@@ -45,6 +50,18 @@ source ~/.profile
 Installs:
 - ~/.local/bin (commands)
 - ~/.local/lib/trackrec (app files)
+
+The installer checks core dependencies and reads the configuration before
+installing commands. `--link` links the checkout files for development.
+The TUI uses Textual from system Python or a usable checkout `.venv` in
+link mode. Install Textual in the environment you use for the TUI.
+The recording CLI can run without Textual.
+
+Use `./install.sh --with-enrich` to install optional enrichment. It requires
+Mutagen for system Python. Reinstalling without that option removes the
+enrichment tools and their launcher while preserving the configuration
+and credential file. `scripts/install-xfce-menu.sh` creates the optional XFCE
+entries for the commands available in that installation.
 
 ---
 
@@ -80,6 +97,9 @@ has finished. Sinks and loopbacks created by the session are released, while
 existing ones are reused. Stop requests are bounded and report an unconfirmed
 shutdown or cleanup as a failure. TrackRec reads module IDs from
 `pactl list short modules` for cleanup and status.
+For standalone monitoring, `trackrec listen off` removes the modules tagged
+by `trackrec listen on`. This also avoids treating a stale module ID from
+an older installation as proof of ownership.
 
 Active recordings use temporary `.part` names so post-processing sees only
 published audio files. The next encoder starts after the previous one exits.
@@ -151,6 +171,15 @@ playback and verified file again before calling MPRIS Next.
 ~/.config/trackrec/trackrec.conf
 ```
 
+Use one `TRACKREC_KEY=value` assignment per line. Double or single quotes
+allow spaces and literal special characters. Lines starting with `#` are
+comments. A leading `~`, `$HOME` or `${HOME}` in a configured path expands
+to the user's home directory. Other shell expressions are treated as data.
+Configuration is kept in the user's private TrackRec directory. In the TUI
+use `c` to open configuration, `e` to edit the selected text value, and `s`
+to save. `q` during a live stem or enrichment job keeps the TUI open until
+the job finishes. The TUI retains the ten most recent log messages.
+
 ---
 
 # Enrich (optional)
@@ -158,6 +187,12 @@ playback and verified file again before calling MPRIS Next.
 ```
 trackrec enrich recordings/ --write
 ```
+
+Put `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` in the private
+`~/.config/trackrec/.env` file created by `--with-enrich`, or supply them
+through the environment. The wrapper reads those two keys as assignments.
+The compatibility flags can expose a credential in the invoking process's
+command line. The wrapper passes credentials to the backend in its environment.
 
 ---
 
@@ -175,6 +210,9 @@ Normalization previews its plan by default. Write mode requires FFmpeg and ffpro
 checks the output, and preserves the sample rate of a single audio stream. Copy
 mode refuses existing targets. Replace mode preserves the input's permissions
 and ownership and refuses symlink inputs.
+Directory scans skip `.stem-work` and copies matching the selected suffix
+when their corresponding source exists. An explicit file path selects the
+file directly.
 
 The stem batch keeps existing results if the probe fails and reports an error.
 A result that fails a completed probe is replaced only after its replacement
@@ -187,12 +225,66 @@ it without regenerating valid stems. An existing FLAC can complete the retry
 if it passes the same audio comparison. A conflicting FLAC is kept alongside
 the WAV and reported as an error.
 
+## Stem profiles and remote jobs
+
+Local separation needs Docker and compatible NVIDIA drivers and container
+runtime. `GPU_PROFILE=modern` uses the CUDA 12.4 recipe and
+`GPU_PROFILE=pascal` uses the legacy CUDA 11.8 recipe. `GPU_PROFILE=auto`
+uses `nvidia-smi` to select a profile. The Dockerfiles under `scripts/.build/`
+are the build recipes. `BUILD=0` uses local images and fails if a needed
+image is missing. Fetch the Stemgen image explicitly and use `BUILD=1`
+when you intend to build the selected separator image.
+
+The Pascal recipe retains its legacy driver and wheel choices. Its
+Audio Separator 0.44.1 package declares NumPy 2 and PyTorch 2.3 minimums
+that the pinned stack does not meet. The Modern recipe pins ONNX Runtime
+to the CUDA 12.x and cuDNN 9 line to match CUDA 12.4 and PyTorch 2.6.
+The CUDA 12.6 wheels documented for PyTorch 2.12 are a candidate for older
+GPUs with a compatible driver. A profile change requires a real separation
+test on the intended GPUs. [Audio Separator 0.44.1 dependencies](https://pypi.org/pypi/audio-separator/0.44.1/json)
+· [ONNX Runtime CUDA matrix](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements)
+· [PyTorch 2.12 CUDA support](https://pytorch.org/blog/pytorch-2-12-release-blog/)
+
+Use trusted model files and a private model cache. The default `htdemucs.yaml`
+selects the Demucs checkpoint `955717e8-8726e21a.th`. Its SHA-256 is
+`8726e21a993978c7ba086d3872e7608d7d5bfca646ca4aca459ffda844faa8b4`.
+The legacy Torch pin is affected by CVE-2025-32434. The Modern Torch pin
+also predates a later checkpoint-loading fix. Audio Separator 0.44.1's
+Demucs loader uses `weights_only=False`, so its checkpoint trust requirement
+also applies after a Torch upgrade. [Demucs manifest](https://github.com/facebookresearch/demucs/blob/main/demucs/remote/files.txt)
+· [Checkpoint digest](https://huggingface.co/iBoostAI/Demucs-v4/blob/main/955717e8-8726e21a.th)
+· [Audio Separator Demucs loader](https://github.com/nomadkaraoke/python-audio-separator/blob/v0.44.1/audio_separator/separator/uvr_lib_v5/demucs/states.py)
+· [PyTorch CVE-2025-32434 advisory](https://github.com/pytorch/pytorch/security/advisories/GHSA-53q9-r3pm-6pq6)
+· [Later PyTorch checkpoint advisory](https://github.com/pytorch/pytorch/security/advisories/GHSA-63cw-57p8-fm3p)
+
+Remote mode additionally needs SSH and rsync with protected arguments. Each
+stem invocation uses `TRACKREC_STEM_MODE` (`off`, `local` or `remote`) and
+the executable `TRACKREC_STEM_CMD`. Set `TRACKREC_STEM_REMOTE_HOST` and
+`TRACKREC_STEM_REMOTE_BASE` for remote mode. Each remote
+call creates a private, unique job on the configured host and uploads the
+same top-level audio types as the local batch. Results are staged locally.
+Identical existing results can be reused. A conflicting result, interrupted
+transfer or processing failure leaves the remote job for inspection and
+reports its path. A new invocation uses a fresh job. After a successful
+publish, TrackRec removes only the remote directory bearing that job's
+marker. Inspect a retained job before manually recovering or deleting it.
+
+## Release recovery
+
+Run the release script on the release branch from the repository root.
+If execution stops after writing the generated changelog, committing it,
+creating the local tag, or pushing the refs, rerun with the same tag.
+It checks the notes and the release commit before resuming. Branch and tag
+are pushed atomically. GitHub release creation uses the verified remote tag.
+
 # Regression tests
 
-Run the post-processing tests with Python 3, FFmpeg and ffprobe. The audio fixtures
-use FLAC, MP3 and AAC. The tests use temporary directories under `/tmp` and a Docker
-stub for the stem workflow. Session tests use simulated MPRIS and `pactl`, controlled
-Linux processes and real FFmpeg with synthetic audio.
+Run the suite with Python 3, FFmpeg and ffprobe. To exercise installer,
+desktop, TUI and remote checks, also provide the recording CLI dependencies,
+Mutagen, `desktop-file-validate`, Textual and rsync. Tests use temporary
+directories under `/tmp`, synthetic audio, a Docker stub for stems and a
+local SSH substitute for rsync. Session tests use simulated MPRIS and
+`pactl`, controlled Linux processes and real FFmpeg.
 
 ```sh
 python3 -B -m unittest discover -s tests -v
