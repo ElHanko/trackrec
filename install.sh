@@ -17,8 +17,7 @@ Installs trackrec into ~/.local/bin with real files stored under:
   ~/.local/lib/trackrec/
 
 Options:
-  --with-enrich   also install optional enrichment support for trackrec-enrich
-                  and create ~/.config/trackrec/.env template.
+  --with-enrich   also install optional MusicBrainz enrichment
   --link          link files from the repository instead of copying them
                   (useful for development)
 USAGE
@@ -39,7 +38,6 @@ PROFILE="$HOME/.profile"
 
 CFG_DIR="$HOME/.config/trackrec"
 CFG_FILE="$CFG_DIR/trackrec.conf"
-ENV_FILE="$CFG_DIR/.env"
 SCRIPT_DIR="$BIN_SRC"
 
 for cmd in python3 pactl ffmpeg ffprobe timeout install mv ln readlink find sort stat mktemp; do
@@ -62,16 +60,11 @@ if [[ -L "$CFG_FILE" || ( -e "$CFG_FILE" && ! -f "$CFG_FILE" ) ]]; then
   exit 2
 fi
 load_trackrec_config "$CFG_FILE"
-if [[ "$WITH_ENRICH" -eq 1 ]]; then
-  if [[ -L "$ENV_FILE" || ( -e "$ENV_FILE" && ! -f "$ENV_FILE" ) ]]; then
-    echo "Expected a regular credential file at $ENV_FILE" >&2
-    exit 2
-  fi
-  python3 -B "$SCRIPT_DIR/trackrec_config.py" credentials "$ENV_FILE" >/dev/null
-fi
 
 CORE_TOOLS=(
   trackrec
+  trackrec-enrich-spot
+  trackrec-enrich-spot.py
   trackrec-recorder.py
   trackrec-listen-off
   trackrec-listen-on
@@ -99,11 +92,17 @@ WRAPPER_TOOLS=(
 ENRICH_TOOLS=(
   trackrec-enrich
   trackrec-enrich-musicbrainz.py
-  trackrec-enrich-spot
-  trackrec-enrich-spot.py
   trackrec_metadata.py
   trackrec_musicbrainz.py
   trackrec_tags.py
+)
+
+# Older installers placed these API clients directly in the command directory.
+LEGACY_SPOTIFY_TOOLS=(
+  "$BIN_DST/trackrec-enrich-spot"
+  "$BIN_DST/trackrec-enrich-spot.py"
+  "$BIN_DST/spotify_apply_tags.py"
+  "$APP_DIR/spotify_apply_tags.py"
 )
 
 ALL_TOOLS=("${CORE_TOOLS[@]}")
@@ -177,6 +176,9 @@ done
 for name in "${WRAPPER_TOOLS[@]}"; do
   [[ ! -d "$BIN_DST/$name" ]] || { echo "Expected a file at $BIN_DST/$name" >&2; exit 1; }
 done
+for target in "${LEGACY_SPOTIFY_TOOLS[@]}"; do
+  [[ ! -d "$target" ]] || { echo "Expected a file at $target" >&2; exit 1; }
+done
 
 INITIAL_SAMPLE_RATE=44100
 if [[ ! -v TRACKREC_SAMPLE_RATE ]]; then
@@ -197,8 +199,8 @@ defaults=(
   TRACKREC_STEM_MODE=off TRACKREC_STEM_CMD= TRACKREC_STEM_REMOTE_HOST= TRACKREC_STEM_REMOTE_BASE=
 )
 if [[ "$WITH_ENRICH" -eq 1 ]]; then
-  defaults+=(TRACKREC_ENRICH_PROVIDER=spotify TRACKREC_ENRICH_WRITE=1 TRACKREC_ENRICH_FORCE=0 TRACKREC_ENRICH_SET_YEAR=1
-            TRACKREC_ENRICH_SET_DATE=0 TRACKREC_ENRICH_SET_GENRE=0 TRACKREC_ENRICH_DJ=0)
+  defaults+=(TRACKREC_ENRICH_PROVIDER= TRACKREC_ENRICH_WRITE=0 TRACKREC_ENRICH_FORCE=0 TRACKREC_ENRICH_SET_YEAR=1
+            TRACKREC_ENRICH_SET_DATE=0 TRACKREC_ENRICH_SET_GENRE=0)
 fi
 updates=("TRACKREC_TUI_ENABLE_ENRICH=$WITH_ENRICH")
 for assignment in "${defaults[@]}"; do
@@ -213,13 +215,25 @@ chmod 700 -- "$CFG_DIR"
 
 staging="$(mktemp -d -- "$APP_DIR/.install.XXXXXXXX")"
 trap 'rm -rf -- "$staging"' EXIT
-for name in "${ALL_TOOLS[@]}"; do
+install_tool() {
+  local name="$1" target="$2"
   if [[ "$LINK_MODE" -eq 1 ]]; then
-    ln -sfnT -- "$BIN_SRC/$name" "$APP_DIR/$name"
+    ln -sfnT -- "$BIN_SRC/$name" "$target"
   else
     install -m 755 -- "$BIN_SRC/$name" "$staging/$name"
-    mv -fT -- "$staging/$name" "$APP_DIR/$name"
+    mv -fT -- "$staging/$name" "$target"
   fi
+}
+
+for name in "${ALL_TOOLS[@]}"; do
+  install_tool "$name" "$APP_DIR/$name"
+done
+for target in "${LEGACY_SPOTIFY_TOOLS[@]}"; do
+  [[ -e "$target" || -L "$target" ]] || continue
+  case "${target##*/}" in
+    trackrec-enrich-spot) install_tool trackrec-enrich-spot "$target" ;;
+    *) install_tool trackrec-enrich-spot.py "$target" ;;
+  esac
 done
 
 if [[ "$WITH_ENRICH" -eq 0 ]]; then
@@ -249,17 +263,6 @@ EOF
 done
 
 python3 -B "$SCRIPT_DIR/trackrec_config.py" write "$CFG_FILE" "${updates[@]}"
-if [[ "$WITH_ENRICH" -eq 1 ]]; then
-  if [[ ! -f "$ENV_FILE" ]]; then
-    (umask 077; cat > "$ENV_FILE" <<'ENV'
-# Optional enrichment credentials. Keep this file private.
-SPOTIFY_CLIENT_ID=
-SPOTIFY_CLIENT_SECRET=
-ENV
-    )
-  fi
-  chmod 600 -- "$ENV_FILE"
-fi
 
 if ! grep -q 'HOME/.local/bin' "$PROFILE" 2>/dev/null; then
   echo "Updating $PROFILE to include ~/.local/bin in PATH ..."

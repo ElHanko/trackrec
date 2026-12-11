@@ -6,6 +6,8 @@ APP_DIR="$HOME/.local/lib/trackrec"
 
 CORE_TOOLS=(
   trackrec
+  trackrec-enrich-spot
+  trackrec-enrich-spot.py
   trackrec-recorder.py
   trackrec-listen-off
   trackrec-listen-on
@@ -28,18 +30,16 @@ CORE_TOOLS=(
 ENRICH_TOOLS=(
   trackrec-enrich
   trackrec-enrich-musicbrainz.py
-  trackrec-enrich-spot
-  trackrec-enrich-spot.py
   trackrec_metadata.py
   trackrec_musicbrainz.py
   trackrec_tags.py
 )
 
-ALL_TOOLS=("${CORE_TOOLS[@]}" "${ENRICH_TOOLS[@]}")
+ALL_TOOLS=("${CORE_TOOLS[@]}" "${ENRICH_TOOLS[@]}" spotify_apply_tags.py)
 
 echo "Removing trackrec command wrappers from $BIN_DST ..."
 for name in "${ALL_TOOLS[@]}"; do
-  if [[ -e "$BIN_DST/$name" ]]; then
+  if [[ -e "$BIN_DST/$name" || -L "$BIN_DST/$name" ]]; then
     rm -f "$BIN_DST/$name"
     echo "  -> removed wrapper $name"
   fi
@@ -48,7 +48,7 @@ done
 echo
 echo "Removing trackrec files from $APP_DIR ..."
 for name in "${ALL_TOOLS[@]}"; do
-  if [[ -e "$APP_DIR/$name" ]]; then
+  if [[ -e "$APP_DIR/$name" || -L "$APP_DIR/$name" ]]; then
     rm -f "$APP_DIR/$name"
     echo "  -> removed file $name"
   fi

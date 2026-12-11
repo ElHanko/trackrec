@@ -60,7 +60,6 @@ class TrackrecTUI(App):
         "TRACKREC_ENRICH_SET_YEAR",
         "TRACKREC_ENRICH_SET_DATE",
         "TRACKREC_ENRICH_SET_GENRE",
-        "TRACKREC_ENRICH_DJ",
     }
 
     BINDINGS = [
@@ -139,7 +138,6 @@ class TrackrecTUI(App):
                 "TRACKREC_ENRICH_SET_YEAR",
                 "TRACKREC_ENRICH_SET_DATE",
                 "TRACKREC_ENRICH_SET_GENRE",
-                "TRACKREC_ENRICH_DJ",
             ])
 
         preferred_order.append("TRACKREC_PLAYER")
@@ -148,11 +146,11 @@ class TrackrecTUI(App):
         keys: list[str] = []
 
         for key in preferred_order:
-            if key in self.config:
+            if key in self.config or key == "TRACKREC_ENRICH_PROVIDER":
                 keys.append(key)
                 seen.add(key)
 
-        hidden_keys = {"TRACKREC_TUI_ENABLE_ENRICH"}
+        hidden_keys = {"TRACKREC_TUI_ENABLE_ENRICH", "TRACKREC_ENRICH_DJ"}
 
         for key in sorted(self.config.keys()):
             if key in hidden_keys:
@@ -367,11 +365,18 @@ class TrackrecTUI(App):
             self.log_line("trackrec-enrich is not installed")
             return
 
-        outdir = expand_home(self.config.get("TRACKREC_OUTDIR") or "~/recordings")
-        cmd = [str(TRACKREC_ENRICH), outdir]
         provider = self.config.get("TRACKREC_ENRICH_PROVIDER", "")
-        if provider:
-            cmd.extend(("--provider", provider))
+        if provider != "musicbrainz":
+            if provider == "spotify":
+                self.log_line("Spotify Web API enrichment is deprecated and disabled.")
+            elif provider:
+                self.log_line(f"Unknown metadata provider {provider!r}.")
+            self.log_line("Set TRACKREC_ENRICH_PROVIDER=musicbrainz in Config.")
+            self.refresh_view()
+            return
+
+        outdir = expand_home(self.config.get("TRACKREC_OUTDIR") or "~/recordings")
+        cmd = [str(TRACKREC_ENRICH), outdir, "--provider", provider]
 
         if self.config.get("TRACKREC_ENRICH_WRITE", "0") == "1":
             cmd.append("--write")
@@ -387,9 +392,6 @@ class TrackrecTUI(App):
 
         if self.config.get("TRACKREC_ENRICH_SET_GENRE", "0") == "1":
             cmd.append("--set-genre")
-
-        if provider != "musicbrainz" and self.config.get("TRACKREC_ENRICH_DJ", "0") == "1":
-            cmd.append("--dj")
 
         self.log_line(f"$ {' '.join(cmd)}")
 
@@ -549,7 +551,7 @@ class TrackrecTUI(App):
                 self.config[key] = value
                 self.refresh_view()
 
-        self.push_screen(ConfigValueScreen(key, self.config[key]), set_value)
+        self.push_screen(ConfigValueScreen(key, self.config.get(key, "")), set_value)
 
     async def on_key(self, event) -> None:
         if self.view != "config" or not self.config_keys or isinstance(self.screen, ConfigValueScreen):

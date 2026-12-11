@@ -48,7 +48,11 @@ case "$cmd" in
     exec "$SCRIPT_DIR/trackrec-stem" "$@"
     ;;
   enrich)
-    if [[ ! -x "$SCRIPT_DIR/trackrec-enrich" ]]; then
+    invoked_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+    if [[ ! -x "$SCRIPT_DIR/trackrec-enrich" || (
+      "$invoked_dir" == "$(readlink -f -- "$HOME/.local/lib/trackrec")" &&
+      ! -x "$invoked_dir/trackrec-enrich"
+    ) ]]; then
       echo "trackrec enrich is not installed." >&2
       echo "Reinstall with: ./install.sh --with-enrich" >&2
       exit 2
@@ -92,7 +96,7 @@ Usage:
   trackrec watch [SECONDS]
   trackrec normalize [options]
   trackrec stem <recordings-dir>
-  trackrec enrich [options]
+  trackrec enrich [--provider musicbrainz] [paths...] [options]
   trackrec setup
   trackrec route [options]
   trackrec listen <on|off>
@@ -102,6 +106,7 @@ Examples:
   trackrec
   trackrec run spotify
   trackrec status --watch
+  trackrec enrich --provider musicbrainz recordings/
   trackrec listen on
 EOF
     ;;

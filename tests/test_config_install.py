@@ -32,23 +32,48 @@ class ConfigInstallTest(CommandTest):
         result = self.command(ROOT / "bin/trackrec", "normalize", check=True)
         self.assertIn(str(audio), result.stdout)
 
-    def test_enrichment_loads_only_private_credentials_and_keeps_secret_out_of_child_arguments(self):
-        scripts = ("trackrec-enrich-spot", "trackrec_config.py", "trackrec-config.sh")
-        for script in scripts:
-            shutil.copy2(ROOT / "bin" / script, self.scratch)
-        audio = self.input / "fixture.flac"
-        audio.touch()
-        (self.scratch / ".env").write_text("SPOTIFY_CLIENT_ID=wrong\n")
-        self.config.with_name(".env").write_text("export SPOTIFY_CLIENT_ID='private id'\n")
-        (self.scratch / "trackrec-enrich-spot.py").write_text('''
-import os, sys
-assert os.getenv("SPOTIFY_CLIENT_ID") == "private id"
-assert os.getenv("SPOTIFY_CLIENT_SECRET") == "fixture value"
-assert "fixture value" not in sys.argv
-assert sys.argv[2:] == ["--max-retries", "3", "--sleep", "0.2"]
-''')
-        self.command(self.scratch / scripts[0], audio, "--spotify-client-secret", "fixture value",
-                     "--max-retries", "3", "--sleep", "0.2", check=True)
+    @unittest.skipUnless(INSTALL_DEPS, "requires installer dependencies")
+    def test_upgrade_retires_known_spotify_backends_without_migrating_settings(self):
+        self.config.write_text("TRACKREC_SAMPLE_RATE=48000\nTRACKREC_ENRICH_PROVIDER=spotify # legacy\n"
+                               "TRACKREC_ENRICH_WRITE=1\nTRACKREC_ENRICH_DJ=1\n")
+        credentials = self.config.with_name(".env")
+        credentials.write_text('SPOTIFY_CLIENT_SECRET="broken fixture\n')
+        credentials.chmod(0o640)
+        original_stamp = credentials.stat()
+        previous = credentials.read_bytes()
+        self.app.mkdir(parents=True)
+        self.cli.parent.mkdir(parents=True)
+        old_worktree = self.scratch / "old-adapter.py"
+        old_worktree.write_text('#!/usr/bin/env python3\nraise SystemExit("old adapter was run")\n')
+        old_worktree.chmod(0o755)
+        locations = (
+            self.app / "trackrec-enrich-spot", self.app / "trackrec-enrich-spot.py",
+            self.app / "spotify_apply_tags.py", self.cli.parent / "spotify_apply_tags.py",
+            self.cli.parent / "trackrec-enrich-spot", self.cli.parent / "trackrec-enrich-spot.py",
+        )
+        for options in ((), ("--with-enrich", "--link")):
+            with self.subTest(options=options):
+                old_dispatcher = self.cli.parent / "trackrec-enrich"
+                old_dispatcher.symlink_to(old_worktree)
+                for path in locations:
+                    path.unlink(missing_ok=True)
+                    path.symlink_to(old_worktree)
+                self.command(ROOT / "install.sh", *options, check=True)
+                self.assertFalse(old_dispatcher.exists() or old_dispatcher.is_symlink())
+                for path in locations:
+                    result = self.command(path, self.input, "--write")
+                    self.assertEqual(result.returncode, 3, result.stderr)
+                    self.assertIn("deprecated and disabled", result.stderr)
+                self.assertIn("TRACKREC_ENRICH_PROVIDER=spotify # legacy", self.config.read_text())
+                self.assertIn("TRACKREC_ENRICH_WRITE=1\nTRACKREC_ENRICH_DJ=1", self.config.read_text())
+                self.assertEqual(credentials.read_bytes(), previous)
+                current_stamp = credentials.stat()
+                self.assertEqual((current_stamp.st_ino, current_stamp.st_mode, current_stamp.st_mtime_ns),
+                                 (original_stamp.st_ino, original_stamp.st_mode, original_stamp.st_mtime_ns))
+                self.assertIn("old adapter was run", old_worktree.read_text())
+        self.command(self.cli, "uninstall", check=True)
+        self.assertTrue(all(not path.exists() and not path.is_symlink() for path in locations))
+        self.assertEqual(credentials.read_bytes(), previous)
 
     @unittest.skipUnless(INSTALL_DEPS, "requires installer dependencies")
     def test_invalid_configuration_stops_install_before_creating_wrappers(self):
@@ -69,12 +94,19 @@ assert sys.argv[2:] == ["--max-retries", "3", "--sleep", "0.2"]
         self.assertTrue((self.app / "trackrec").is_symlink())
         self.command(self.cli, "enrich", "--help", check=True)
         env_file = self.config.with_name(".env")
+        self.assertFalse(env_file.exists())
+        self.assertIn("TRACKREC_ENRICH_PROVIDER=''", self.config.read_text())
+        self.assertIn("TRACKREC_ENRICH_WRITE=0", self.config.read_text())
+        result = self.command(self.cli, "enrich", self.input, "--write")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("No metadata provider selected", result.stderr)
         env_file.write_text("# preserve optional credentials\n")
 
         self.command(ROOT / "install.sh", check=True)
         self.assertEqual(self.command(self.cli, "enrich", "--help").returncode, 2)
         self.assertFalse((self.app / "trackrec").is_symlink())
-        self.assertFalse((self.app / "trackrec-enrich-spot.py").exists())
+        self.assertFalse((self.app / "trackrec-enrich-musicbrainz.py").exists())
+        self.assertIn("deprecated and disabled", self.command(self.app / "trackrec-enrich-spot.py").stderr)
         self.assertEqual(self.config.parent.stat().st_mode & 0o777, 0o700)
         self.assertEqual(self.config.stat().st_mode & 0o777, 0o600)
         self.assertIn('# retain this comment\nTRACKREC_PLAYER=vlc\nTRACKREC_SAMPLE_RATE=48000', self.config.read_text())
@@ -84,6 +116,15 @@ assert sys.argv[2:] == ["--max-retries", "3", "--sleep", "0.2"]
         self.assertFalse(self.app.exists())
         self.assertTrue(self.config.is_file())
         self.assertEqual(env_file.read_text(), "# preserve optional credentials\n")
+
+    @unittest.skipUnless(INSTALL_DEPS, "requires installer dependencies")
+    def test_base_link_installation_does_not_dispatch_to_checkout_enrichment(self):
+        self.config.write_text("TRACKREC_SAMPLE_RATE=48000\nTRACKREC_ENRICH_PROVIDER=musicbrainz\n")
+        self.command(ROOT / "install.sh", "--link", check=True)
+        result = self.command(self.cli, "enrich", "--help")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("is not installed", result.stderr)
+        self.assertIn("TRACKREC_ENRICH_PROVIDER=musicbrainz", self.config.read_text())
 
     @unittest.skipUnless(INSTALL_DEPS and shutil.which("desktop-file-validate"), "requires installer and desktop validators")
     def test_desktop_entries_with_spaces_are_valid(self):

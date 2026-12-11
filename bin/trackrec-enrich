@@ -3,16 +3,17 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ $# -eq 1 && ( "$1" == --help || "$1" == -h ) ]]; then
-  echo "trackrec enrich [--provider spotify|musicbrainz] [paths...] [options]"
-  echo "Select a provider with --provider or TRACKREC_ENRICH_PROVIDER (default: spotify)."
-  echo "Use --provider <name> --help for provider options."
+  echo "trackrec enrich [--provider musicbrainz] [paths...] [options]"
+  echo "Select MusicBrainz with --provider musicbrainz or TRACKREC_ENRICH_PROVIDER=musicbrainz."
+  echo "Without a selection, no provider is contacted. Spotify Web API enrichment is deprecated and disabled."
+  echo "Use --provider musicbrainz --help for provider options."
   exit 0
 fi
 
 # shellcheck source=bin/trackrec-config.sh
 source "$SCRIPT_DIR/trackrec-config.sh"
 load_trackrec_config "$HOME/.config/trackrec/trackrec.conf"
-provider="${TRACKREC_ENRICH_PROVIDER:-spotify}"
+provider="${TRACKREC_ENRICH_PROVIDER:-}"
 args=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -22,6 +23,10 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --provider=*) provider="${1#*=}"; shift ;;
+    --spotify-client-id|--spotify-client-secret|--spotify-client-id=*|--spotify-client-secret=*)
+      echo "Spotify Web API enrichment is deprecated and disabled. Remove Spotify credential options." >&2
+      exit 2
+      ;;
     --) args+=("$@"); break ;;
     *) args+=("$1"); shift ;;
   esac
@@ -29,24 +34,19 @@ done
 
 case "$provider" in
   spotify)
-    [[ -x "$SCRIPT_DIR/trackrec-enrich-spot" ]] || { echo "Spotify enrichment is missing." >&2; exit 3; }
-    exec "$SCRIPT_DIR/trackrec-enrich-spot" "${args[@]}"
+    echo "Spotify Web API enrichment is deprecated and disabled. Select MusicBrainz explicitly to use it." >&2
+    exit 3
     ;;
   musicbrainz)
     [[ -f "$SCRIPT_DIR/trackrec-enrich-musicbrainz.py" ]] || { echo "MusicBrainz enrichment is missing." >&2; exit 3; }
-    for arg in "${args[@]}"; do
-      case "$arg" in
-        --) break ;;
-        --spotify-client-id|--spotify-client-secret|--spotify-client-id=*|--spotify-client-secret=*)
-          echo "Spotify credential options require --provider spotify." >&2
-          exit 2
-          ;;
-      esac
-    done
     exec python3 -B -u "$SCRIPT_DIR/trackrec-enrich-musicbrainz.py" "${args[@]}"
     ;;
+  '')
+    echo "No metadata provider selected. Use --provider musicbrainz or set TRACKREC_ENRICH_PROVIDER=musicbrainz." >&2
+    exit 2
+    ;;
   *)
-    echo "Unknown metadata provider '$provider'. Choose spotify or musicbrainz." >&2
+    echo "Unknown metadata provider '$provider'. Choose musicbrainz." >&2
     exit 2
     ;;
 esac

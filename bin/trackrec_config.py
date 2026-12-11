@@ -10,7 +10,6 @@ import tempfile
 
 ASSIGNMENT = re.compile(r"(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)")
 CONFIG_KEY = re.compile(r"TRACKREC_[A-Z0-9_]+")
-CREDENTIALS = {"SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET"}
 PATH_KEYS = {"TRACKREC_OUTDIR", "TRACKREC_STEM_CMD", "TRACKREC_STEM_REMOTE_BASE"}
 
 
@@ -28,18 +27,18 @@ def config_lines(path):
         return []
 
 
-def assignments(path, lines, credentials=False):
+def assignments(path, lines):
     for number, line in enumerate(lines, 1):
         line = line.strip()
         if not line or line.startswith("#"):
             continue
         pair = ASSIGNMENT.fullmatch(line)
         if not pair:
-            if not credentials and re.match(r"(?:export\s+)?TRACKREC_", line):
+            if re.match(r"(?:export\s+)?TRACKREC_", line):
                 raise ValueError(f"{path}:{number}: expected KEY=value")
             continue
         key, value = pair.groups()
-        if not (key in CREDENTIALS if credentials else CONFIG_KEY.fullmatch(key)):
+        if not CONFIG_KEY.fullmatch(key):
             continue
         try:
             lexer = shlex.shlex(value, posix=True)
@@ -54,8 +53,8 @@ def assignments(path, lines, credentials=False):
         yield number - 1, key, value
 
 
-def load_config(path, credentials=False):
-    return {key: value for _, key, value in assignments(path, config_lines(path), credentials)}
+def load_config(path):
+    return {key: value for _, key, value in assignments(path, config_lines(path))}
 
 
 def save_config(path, updates):
@@ -89,9 +88,11 @@ if __name__ == "__main__":
     try:
         if action == "write":
             save_config(path, dict(option.split("=", 1) for option in options))
-        else:
-            for key, value in load_config(path, credentials=action == "credentials").items():
+        elif action == "read":
+            for key, value in load_config(path).items():
                 print(key + "=" + (expand_home(value) if key in PATH_KEYS else value))
+        else:
+            raise ValueError(f"unknown configuration command: {action}")
     except (OSError, ValueError) as exc:
         print(f"trackrec config: {exc}", file=sys.stderr)
         sys.exit(2)

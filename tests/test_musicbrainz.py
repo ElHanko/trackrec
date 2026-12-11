@@ -235,6 +235,14 @@ class MusicBrainzMatchTest(CommandTest):
             client.get("recording", REC)
         transport.assert_called_once()
 
+    def test_redirected_musicbrainz_identifier_leaves_the_lookup_unresolved(self):
+        client = mb.MusicBrainzClient(lock_path=self.scratch / "rate.lock")
+        redirect = fixture_http_error(301, {"Location": f"{mb.API}/recording/{OTHER}"})
+        with patch.object(client, "open", side_effect=redirect) as transport:
+            with self.assertRaisesRegex(ProviderError, "MusicBrainz HTTP 301"):
+                client.get("recording", REC)
+        transport.assert_called_once()
+
 
 @unittest.skipUnless(HAS_MUTAGEN and FFMPEG, "requires Mutagen and FFmpeg")
 class MusicBrainzFileTest(CommandTest):
@@ -323,6 +331,31 @@ class MusicBrainzFileTest(CommandTest):
         self.assertEqual(saved.tags.values("isrc"), (CODE,))
         self.assertEqual(saved.tags.audio.pictures[0].data, cover.data)
 
+    def test_historical_source_aliases_remain_local_and_neutral_source_takes_precedence(self):
+        historical = "spotify:track:" + "0" * 22
+        neutral = "file:///original.flac"
+        for name, tag in (("legacy.flac", "SPOTIFY_URL"), ("legacy.mp3", "SPOTIFYURL")):
+            with self.subTest(name=name):
+                path = self.audio_fixture(name)
+                tags = AudioTags(path)
+                tags.set_text(tag, (historical,))
+                tags.set_text(mb.RECORDING_ID, (REC,))
+                tags.save()
+                before = path.read_bytes()
+                audio = MetadataFile(path)
+                self.assertEqual(audio.query().source_url, historical)
+                client = FixtureClient({("recording", REC): EXTENDED})
+                provider = mb.MusicBrainzProvider(client)
+                self.assertEqual(provider.search(audio.query(), mb.RECORDING_FIELDS).identifier, REC)
+                self.assertEqual([(entity, identifier) for entity, identifier, _ in client.calls],
+                                 [("recording", REC)])
+                self.assertNotIn(historical, str(client.calls))
+                self.assertEqual(path.read_bytes(), before)
+                audio.tags.set_text("TRACKREC_SOURCE_URL", (neutral,))
+                audio.tags.save()
+                self.assertEqual(MetadataFile(path).query().source_url, neutral)
+                self.assertEqual(MetadataFile(path).tags.values(tag), (historical,))
+
     def test_cli_reports_a_finished_track_while_the_next_lookup_is_pending(self):
         for name, identifier in (("first.flac", REC), ("second.flac", OTHER)):
             tags = AudioTags(self.audio_fixture(name))
@@ -359,11 +392,28 @@ class MusicBrainzFileTest(CommandTest):
         config = self.home / ".config/trackrec/trackrec.conf"
         config.write_text(f"TRACKREC_OUTDIR={quote(str(self.input))}\nTRACKREC_ENRICH_PROVIDER=musicbrainz\n")
         config.with_name(".env").write_text('SPOTIFY_CLIENT_ID="invalid optional Spotify config\n')
-        path = self.audio_fixture("fixture.flac")
+        path = self.audio_fixture("fixture with spaces.flac")
         tags = AudioTags(path)
         tags.set_text(mb.RECORDING_ID, (REC,))
+        source = "spotify:track:" + "0" * 22
+        tags.set_text("SPOTIFY_URL", (source,))
+        tags.set_text("SPOTIFY_TRACK_ID", ("0" * 22,))
+        tags.set_text("SPOTIFY_LABEL", ("Existing label",))
+        tags.set_text("TRACKREC_METADATA", (json.dumps({
+            "fields": {"SPOTIFY_LABEL": ["spotify", "0" * 22]},
+            "providers": {"spotify": {"id": "0" * 22, "unavailable": ["genre"]}},
+        }),))
+        cover = Cover(png(42), "image/png")
+        tags.set_cover(cover)
         tags.save()
         before = path.read_bytes()
+        sound = self.hashes(path)
+        index = self.input / ".spotify_index"
+        index.write_text(source + "\n")
+        working = self.input / ".stem-work"
+        working.mkdir()
+        (working / "unfinished.flac").write_bytes(b"unfinished test file")
+        (self.input / "active.part").write_bytes(b"unfinished test file")
 
         script = self.scratch / "offline.py"
         script.write_text(
@@ -388,8 +438,19 @@ exec {quote(sys.executable)} "$@"
         dry = self.command(cli, "enrich", "--dump", "--quiet", check=True)
         self.assertEqual(json.loads(dry.stdout)["confidence"], "exact")
         self.assertEqual(path.read_bytes(), before)
-        self.command(cli, "enrich", "--provider=musicbrainz", path, "--write", check=True)
-        self.assertEqual(MetadataFile(path).tags.values("isrc"), (CODE,))
+        config.write_text(f"TRACKREC_OUTDIR={quote(str(self.input))}\nTRACKREC_ENRICH_PROVIDER=spotify\n")
+        result = self.command(cli, "enrich", "--provider=musicbrainz", self.input, "--write", check=True)
+        self.assertIn("Done: ok=1 fail=0", result.stdout)
+        saved = MetadataFile(path)
+        self.assertEqual(saved.tags.values("isrc"), (CODE,))
+        self.assertEqual(saved.tags.values("SPOTIFY_TRACK_ID"), ("0" * 22,))
+        self.assertEqual(saved.tags.values("SPOTIFY_LABEL"), ("Existing label",))
+        self.assertEqual(saved.written["SPOTIFY_LABEL"], ["spotify", "0" * 22])
+        self.assertEqual(saved.unavailable("spotify", "0" * 22), {"genre"})
+        self.assertEqual(saved.query().source_url, source)
+        self.assertEqual(saved.tags.audio.pictures[0].data, cover.data)
+        self.assertEqual(index.read_text(), source + "\n")
+        self.assertEqual(self.hashes(path), sound)
         invalid = self.command(cli, "enrich", "--provider", "unknown", path)
         self.assertEqual(invalid.returncode, 2)
         self.assertIn("Unknown metadata provider", invalid.stderr)
