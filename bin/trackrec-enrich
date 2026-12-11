@@ -43,7 +43,7 @@ case "$provider" in
           ;;
       esac
     done
-    exec python3 -B "$SCRIPT_DIR/trackrec-enrich-musicbrainz.py" "${args[@]}"
+    exec python3 -B -u "$SCRIPT_DIR/trackrec-enrich-musicbrainz.py" "${args[@]}"
     ;;
   *)
     echo "Unknown metadata provider '$provider'. Choose spotify or musicbrainz." >&2

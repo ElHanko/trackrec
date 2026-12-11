@@ -2,7 +2,9 @@ import importlib.util
 import io
 import json
 import os
+import select
 from shlex import quote
+import subprocess
 import sys
 import unittest
 from unittest.mock import patch
@@ -321,6 +323,34 @@ class MusicBrainzFileTest(CommandTest):
         self.assertEqual(saved.tags.values("isrc"), (CODE,))
         self.assertEqual(saved.tags.audio.pictures[0].data, cover.data)
 
+    def test_cli_reports_a_finished_track_while_the_next_lookup_is_pending(self):
+        for name, identifier in (("first.flac", REC), ("second.flac", OTHER)):
+            tags = AudioTags(self.audio_fixture(name))
+            tags.set_text(mb.RECORDING_ID, (identifier,))
+            tags.save()
+        self.env["PYTHONPATH"] = os.pathsep.join(map(str, (self.scratch, ROOT / "bin")))
+        (self.scratch / "sitecustomize.py").write_text(
+            "import sys\n"
+            "import trackrec_musicbrainz as mb\n"
+            "def fixture(self, url):\n"
+            f"    if url.startswith(mb.API + '/recording/{OTHER}?'):\n"
+            "        sys.stdin.read(1)\n"
+            "        return None\n"
+            f"    assert url.startswith(mb.API + '/recording/{REC}?')\n"
+            f"    return {dict(EXTENDED, length=550)!r}\n"
+            "mb.MusicBrainzClient.request = fixture\n"
+        )
+        with subprocess.Popen(
+            [ROOT / "bin/trackrec", "enrich", "--provider", "musicbrainz", self.input],
+            env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as process:
+            ready, _, _ = select.select([process.stdout], [], [], 5)
+            line = process.stdout.readline() if ready else b""
+            _, stderr = process.communicate(input=b"\n", timeout=10)
+        self.assertIn(f"[exact] MusicBrainz recording {REC}".encode(), line)
+        self.assertIn(b"[missing]", stderr)
+        self.assertEqual(process.returncode, 1)
+
     def test_installed_public_cli_selects_musicbrainz_without_using_spotify(self):
         if not all(importlib.util.find_spec(name) for name in ("dbus", "gi")):
             self.skipTest("requires installer dependencies")
@@ -348,8 +378,8 @@ class MusicBrainzFileTest(CommandTest):
             "runpy.run_path(sys.argv[0], run_name='__main__')\n"
         )
         self.stub("python3", f"""
-if [[ "$1" == -B && "${{2:-}}" == */trackrec-enrich-musicbrainz.py ]]; then
-    exec {quote(sys.executable)} -B {quote(str(script))} "${{@:2}}"
+if [[ "$1" == -B && "${{2:-}}" == -u && "${{3:-}}" == */trackrec-enrich-musicbrainz.py ]]; then
+    exec {quote(sys.executable)} -B -u {quote(str(script))} "${{@:3}}"
 fi
 [[ "${{2:-}}" != */trackrec-enrich-spot.py ]] || exit 99
 exec {quote(sys.executable)} "$@"
