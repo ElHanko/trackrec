@@ -120,6 +120,10 @@ notification that resumes playback allows up to 120 ms for a metadata update
 before the next read. The track ID and URL distinguish real changes. Tags are
 fixed when the encoder starts so the file retains its capture-time metadata
 when the player updates the same track's tags.
+The recorder writes the original MPRIS URL to `TRACKREC_SOURCE_URL`.
+It also writes `SPOTIFY_URL` when that URL identifies a Spotify track.
+The existing status keys `spotify_url` and `last_spotify_url` keep their
+original meaning as raw MPRIS URLs for status readers.
 
 Pause and seek close the active segment. Continuing the same track starts
 another file. Separate segments preserve both sides of the interruption and
@@ -146,6 +150,9 @@ and compatible URL lines to `.spotify_index`. Older URL-only lines are retained
 as history. TrackRec can record those tracks again to obtain verified results.
 Autoskip schedules one request for the current duplicate and checks the owner,
 playback and verified file again before calling MPRIS Next.
+Tag edits change the file stamp. TrackRec keeps the index entry and treats
+the edited file as unverified for duplicate protection, as it does for
+other file edits.
 
 ---
 
@@ -190,9 +197,73 @@ trackrec enrich recordings/ --write
 
 Put `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` in the private
 `~/.config/trackrec/.env` file created by `--with-enrich`, or supply them
-through the environment. The wrapper reads those two keys as assignments.
+through the environment. Populated values in that file override the
+environment. Empty template values leave the environment in effect.
 The compatibility flags can expose a credential in the invoking process's
-command line. The wrapper passes credentials to the backend in its environment.
+command line. They override the other inputs, and the wrapper passes
+credentials to the backend in its environment.
+
+`trackrec enrich` and the TUI use the optional Spotify adapter. It checks
+`TRACKREC_SOURCE_URL` and falls back to historical `SPOTIFY_URL` spellings
+when the neutral tag is absent. Accepted references use `spotify:track:<id>`
+or a supported `open.spotify.com` track path with a 22-character ID.
+The adapter checks that Spotify returns the same track ID before writing.
+
+The CLI previews by default. Use `--write` to apply the requested tags.
+The Spotify adapter retains its `SPOTIFY_*` tags and opt-in
+`--set-year`, `--set-date`, `--set-genre` and `--dj` fields.
+Existing nonempty tags are protected by default. `--force` permits replacing
+requested values for an exact match when the source provides those values.
+It also rechecks fields previously marked unavailable. `--dump` explicitly
+requests Spotify data even when the file's tags are complete. Directory scans
+process supported published audio and skip `.part` files and `.stem-work`.
+
+The adapter requests credentials only when a file needs a lookup.
+`--max-retries` and `--sleep` control retries and pacing. A 401 triggers
+one token refresh. A rate limit with a wait longer than 60 seconds ends
+the run and reports the server's delay. Optional Spotify endpoints can
+return unavailable fields, including genres and audio features.
+
+## Metadata fields and file formats
+
+The common tag layer supports title, artist, album artist, album, release date,
+track and disc number, genre, ISRC, BPM, initial key, provider identifiers and
+JPEG or PNG covers. It stores free-form tags and field provenance in each
+format's native tag system.
+
+| Audio | Tag storage and limits |
+|---|---|
+| FLAC | Vorbis comments and FLAC picture blocks |
+| MP3 | ID3v2.3 or v2.4 frames, including native TXXX and APIC. BPM is an integer. ID3v2.3 supports a year or full day for the date. Writing ID3v2.2 is refused. |
+| Ogg Vorbis and Ogg Opus | Vorbis-style comments and embedded picture blocks. Other Ogg codecs are outside the supported set. |
+| M4A | MP4 atoms and iTunes free-form tags. AAC and ALAC were tested. BPM is an integer. |
+
+MP3 and M4A share the date slot between year and date. A later date request
+can refine the year previously saved by enrichment. Existing covers are
+preserved by default. An explicit cover replacement updates the front cover
+or the first MP4 cover. The Spotify adapter does not fetch artwork.
+Tag changes are applied to a temporary copy in the same directory and
+published after the stream opens successfully and the original's file stamp
+is rechecked. Writes require a writable regular file with one hard link.
+
+## Provider interface
+
+`trackrec_metadata.py` defines `MetadataProvider.lookup(identifier, fields)`
+and `search(query, fields)`. The query carries the source URL, known tags,
+provider IDs and file duration. Providers return a `TrackMatch` with an
+identifier, confidence and requested field values. Preserve version markers
+such as Extended Mix, Radio Edit, remix and remaster when assessing the track
+and release. Treat title and artist similarity or ISRC alone as insufficient
+when the release or version is unclear. The writer accepts only an exact
+match and checks the requested ID for direct lookups.
+
+An omitted field is unknown. A returned `None` marks it unavailable for
+that provider and ID. Both leave existing tags intact. `TRACKREC_METADATA`
+records the source of each written field and explicitly unavailable fields
+for an evaluated ID. Providers can distinguish authentication failures,
+temporary failures and rate limits with the shared exception types.
+Spotify implements lookup by track reference. Search and additional providers
+can use the same contract in a later phase.
 
 ---
 
