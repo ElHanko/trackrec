@@ -174,7 +174,7 @@ other file edits.
 | trackrec stop | stop |
 | trackrec status | status |
 | trackrec normalize | normalize |
-| trackrec stem | create stems |
+| trackrec stem | experimental stem command, disabled by default |
 | trackrec enrich | request metadata from a selected provider |
 | trackrec listen on/off | monitor |
 | trackrec uninstall | remove |
@@ -394,6 +394,14 @@ if it passes the same audio comparison. A conflicting FLAC is kept alongside
 the WAV and reported as an error.
 
 ## Stem profiles and remote jobs
+
+The Modern and Pascal profiles are outside the qualified release scope.
+The CLI and TUI block local and remote stem jobs by default, including jobs
+configured before upgrading. Existing stem settings are kept. For separate
+qualification only, set `TRACKREC_ALLOW_UNQUALIFIED_STEMS=1` in the
+environment of the CLI or TUI process. The setting is read before
+`trackrec.conf`. The standard installer does not install GPU dependencies
+or download models.
 
 Local separation needs Docker and compatible NVIDIA drivers and container
 runtime. `GPU_PROFILE=modern` uses the CUDA 12.4 recipe and

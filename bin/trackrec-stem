@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ "${TRACKREC_ALLOW_UNQUALIFIED_STEMS:-0}" != 1 ]]; then
+  echo "Stem processing is outside the qualified release scope and is disabled by default." >&2
+  exit 2
+fi
+
 INPUT_DIR="${1:-}"
 if [[ -z "$INPUT_DIR" ]]; then
   echo "Usage: trackrec-stem <recordings-dir>" >&2

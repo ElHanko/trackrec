@@ -64,6 +64,22 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
             await app.read_output_task
             await pilot.press("q")
 
+    async def test_stem_shortcut_blocks_an_existing_local_configuration(self):
+        helper = self.directory / "stem-helper"
+        marker = self.directory / "ran"
+        helper.write_text('#!/bin/sh\ntouch "${0%/*}/ran"\n')
+        helper.chmod(0o755)
+        self.config.write_text(f'TRACKREC_OUTDIR="{self.directory}"\n'
+                               f'TRACKREC_STEM_CMD="{helper}"\n'
+                               'TRACKREC_STEM_MODE=local\n')
+        app = self.module.TrackrecTUI()
+        with patch.dict(os.environ, TRACKREC_ALLOW_UNQUALIFIED_STEMS="0"):
+            async with app.run_test() as pilot:
+                await pilot.press("m")
+                await app.read_output_task
+                self.assertTrue(any("outside the qualified release scope" in line for line in app.log_lines))
+                self.assertFalse(marker.exists())
+
     async def test_enrichment_uses_existing_command_and_configured_flags(self):
         outdir = self.directory / "fixture music"
         self.config.write_text(f'TRACKREC_OUTDIR="{outdir}"\nTRACKREC_TUI_ENABLE_ENRICH=1\n'

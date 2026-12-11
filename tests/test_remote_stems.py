@@ -7,6 +7,28 @@ import unittest
 from support import CommandTest, ROOT
 
 
+class StemReleaseGateTest(CommandTest):
+    def test_legacy_config_cannot_enable_unqualified_stems(self):
+        helper = self.stub("fixture-processor", 'touch processor-ran')
+        self.stub("ssh", 'touch ssh-ran')
+        config = self.home / ".config/trackrec/trackrec.conf"
+        config.parent.mkdir(parents=True)
+        (self.input / "fixture.flac").touch()
+        for mode in ("local", "remote"):
+            with self.subTest(mode=mode):
+                config.write_text(f"TRACKREC_STEM_MODE={mode}\n"
+                                  f"TRACKREC_STEM_CMD={quote(str(helper))}\n"
+                                  "TRACKREC_STEM_REMOTE_HOST=fixture-host\n"
+                                  f"TRACKREC_STEM_REMOTE_BASE={quote(str(self.scratch / 'remote'))}\n"
+                                  "TRACKREC_ALLOW_UNQUALIFIED_STEMS=1\n")
+                result = self.command(ROOT / "bin/trackrec", "stem", self.input)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("outside the qualified release scope", result.stderr)
+                self.assertFalse((self.scratch / "processor-ran").exists())
+                self.assertFalse((self.scratch / "ssh-ran").exists())
+                self.assertFalse((self.input / "stems").exists())
+
+
 @unittest.skipUnless(shutil.which("rsync"), "requires rsync")
 class RemoteStemTest(CommandTest):
     def setUp(self):
@@ -14,6 +36,7 @@ class RemoteStemTest(CommandTest):
         self.remote = self.scratch / "remote jobs ' & #"
         self.log = self.scratch / "jobs.jsonl"
         self.env["STEM_TEST_JOBS"] = str(self.log)
+        self.env["TRACKREC_ALLOW_UNQUALIFIED_STEMS"] = "1"
         self.command_path = self.scratch / "processor ' with spaces"
         self.command_path.write_text('''#!/usr/bin/env python3
 import json, os, sys
