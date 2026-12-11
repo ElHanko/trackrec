@@ -67,6 +67,16 @@ class Routing:
     def list(self, kind):
         return self.pactl("list", kind, structured=True)
 
+    def list_modules(self):
+        # Some pactl versions omit module IDs from the JSON listing.
+        modules = []
+        for line in self.pactl("list", "short", "modules").splitlines():
+            fields = line.split("\t", 3)
+            if len(fields) >= 2 and fields[0].isdecimal():
+                index, name, *rest = fields
+                modules.append({"index": int(index), "name": name, "argument": rest[0] if rest else ""})
+        return modules
+
     def load_module(self, name, *args):
         # Record intent before the request. The token also identifies a module
         # if pactl exits before returning the module index.
@@ -84,7 +94,7 @@ class Routing:
                              f'sink_properties="device.description=REC {self.module_tag}"')
         if not listen:
             return
-        modules = self.list("modules")
+        modules = self.list_modules()
         if any(is_monitor(module) for module in modules):
             return
         sink = self.pactl("get-default-sink")
@@ -199,7 +209,7 @@ class Routing:
         self.deadline = min(self.deadline, deadline) if self.deadline is not None else deadline
         self.restore_routes()
         for name in reversed(self.session["modules"][:]):
-            for module in self.list("modules"):
+            for module in self.list_modules():
                 if module["name"] == name and self.module_tag in (module.get("argument") or ""):
                     # Preserve a session-created sink if somebody else is now using it.
                     if name == "module-null-sink":
@@ -462,8 +472,8 @@ def snapshot():
     audio_error = ""
     try:
         info = audio.pactl("info", structured=True)
-        sinks, sources, modules, streams = (audio.list(kind) for kind in
-                                           ("sinks", "sources", "modules", "sink-inputs"))
+        sinks, sources, modules, streams = (audio.list("sinks"), audio.list("sources"),
+                                            audio.list_modules(), audio.list("sink-inputs"))
     except (OSError, RuntimeError, ValueError) as exc:
         audio_error = str(exc)
     rec = next((sink["index"] for sink in sinks if sink["name"] == "rec"), None)

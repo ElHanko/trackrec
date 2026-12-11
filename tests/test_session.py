@@ -26,6 +26,12 @@ if args == ["info"]:
     print(json.dumps({"server_name": "Fixture", "default_sink_name": "speakers"}))
 elif args == ["get-default-sink"]:
     print("speakers")
+elif args == ["list", "short", "modules"]:
+    for module in state["modules"]:
+        print(f'{module["index"]}\t{module["name"]}\t{module["argument"]}\t')
+elif args == ["list", "modules"]:
+    print(json.dumps([{k: v for k, v in module.items() if k != "index"}
+                      for module in state["modules"]]))
 elif args[0] == "list":
     print(json.dumps(state[args[1]]))
 else:
@@ -39,6 +45,8 @@ else:
         print(number)
     elif args[0] == "unload-module":
         module = next(row for row in state["modules"] if row["index"] == int(args[1]))
+        if module["name"] == "module-null-sink" and path.with_name("fail-unload-sink").exists():
+            raise SystemExit(7)
         state["modules"].remove(module)
         if module["name"] == "module-null-sink":
             state["sinks"] = [s for s in state["sinks"] if s["name"] != "rec"]
@@ -361,7 +369,10 @@ class SessionTest(SessionFixture):
     def test_parallel_start_stop_and_restart_with_real_encoder(self):
         first = self.start("--listen")
         self.wait_for_audio()
-        self.assertEqual(self.status()["encoder_running"], 1)
+        status = self.status()
+        self.assertEqual((status["encoder_running"], status["loopback_on"], status["loopback_module_id"]),
+                         (1, 1, "61"))
+        self.assertEqual(status["audio_error"], "")
         second = self.command(self.trackrec, "run", "fixture", "--out", self.input)
         self.assertNotEqual(second.returncode, 0)
         self.assertIn("already running", second.stderr)
@@ -370,7 +381,9 @@ class SessionTest(SessionFixture):
         self.assertEqual(first.wait(timeout=3), 0)
         self.assertEqual(self.stop().returncode, 0)
         self.assert_restored()
-        self.assertEqual(self.status()["recorder_running"], 0)
+        status = self.status()
+        self.assertEqual((status["recorder_running"], status["loopback_on"], status["loopback_module_id"]),
+                         (0, 0, ""))
         self.assertEqual(self.load(self.recording)["LAST_RESULT"], "PARTIAL")
         path, = self.input.glob("*.flac")
         self.assert_playable(path)
@@ -535,6 +548,26 @@ class SessionTest(SessionFixture):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_restored()
 
+    def test_module_unload_failure_is_retried_after_the_loopback_is_removed(self):
+        self.env["AUDIO_PLAYBACK"] = "Paused"
+        runner = self.start("--listen")
+        self.wait_for_route()
+        failure = self.scratch / "fail-unload-sink"
+        failure.touch()
+        result = self.stop()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotEqual(runner.wait(timeout=3), 0)
+        self.assertIn("unload-module 60", result.stderr)
+        self.assertEqual(self.current_streams(), [self.stream(27)])
+        self.assertEqual(self.load(self.session)["phase"], "cleanup_failed")
+        self.assertEqual(self.load(self.session)["modules"], ["module-null-sink"])
+        self.assertEqual(self.status()["loopback_on"], 0)
+        failure.unlink()
+        result = self.stop()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_restored()
+        self.assertEqual(self.load(self.session)["modules"], [])
+
     def test_move_timeout_keeps_the_routing_journal_for_recovery(self):
         (self.scratch / "timeout-move").touch()
         runner = self.start()
@@ -556,6 +589,7 @@ class SessionTest(SessionFixture):
         self.env["AUDIO_PLAYBACK"] = "Paused"
         runner = self.start("--listen", "--no-follow")
         self.wait_for_route()
+        self.assertEqual(self.status()["loopback_module_id"], "42")
         replacement = self.stream(27)
         replacement["properties"]["object.serial"] = "different-stream"
         self.audio_state["sink-inputs"] = [replacement]
