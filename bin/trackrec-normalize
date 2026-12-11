@@ -179,9 +179,14 @@ fail=0
 for p in "${paths[@]}"; do
   [[ "$p" == /* ]] || p="$PWD/$p"
   if [[ -d "$p" ]]; then
-    exec {scan_fd}< <(find "$p" -type f \( -iname '*.flac' -o -iname '*.mp3' -o -iname '*.ogg' -o -iname '*.opus' -o -iname '*.m4a' \) -print0 | sort -z)
+    exec {scan_fd}< <(find "$p" -type d -name '.stem-work' -prune -o \
+      -type f \( -iname '*.flac' -o -iname '*.mp3' -o -iname '*.ogg' -o -iname '*.opus' -o -iname '*.m4a' \) -print0 | sort -z)
     scan_pid="$!"
     while IFS= read -r -d '' -u "$scan_fd" f; do
+      stem="${f%.*}"
+      if [[ "$stem" == *."$SUFFIX" && -f "${stem%."$SUFFIX"}.${f##*.}" ]]; then
+        continue
+      fi
       files+=("$f")
     done
     exec {scan_fd}<&-

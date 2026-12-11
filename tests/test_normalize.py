@@ -170,6 +170,26 @@ class NormalizeTest(CommandTest):
         self.assertEqual(probe.stdout.strip(), "48000")
         self.assert_no_temporary_output()
 
+    def test_directory_scan_skips_copies_with_a_source_and_stem_work(self):
+        source = self.audio(self.input / "fixture.flac")
+        copy = self.input / "fixture.DJ.flac"
+        copy.write_bytes(source.read_bytes())
+        remix = self.input / "fixture.DJ.remix.flac"
+        remix.write_bytes(source.read_bytes())
+        work = self.input / ".stem-work"
+        work.mkdir()
+        (work / "bass.flac").write_bytes(source.read_bytes())
+
+        result = self.normalize(self.input, "--suffix", "DJ")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"Input : {source}", result.stdout)
+        self.assertIn(f"Input : {remix}", result.stdout)
+        self.assertNotIn(f"Input : {copy}", result.stdout)
+        self.assertNotIn("bass.flac", result.stdout)
+        explicit = self.normalize(copy, "--suffix", "DJ")
+        self.assertEqual(explicit.returncode, 0, explicit.stderr)
+        self.assertIn(f"Input : {copy}", explicit.stdout)
+
     def test_batch_reports_directory_scan_failure(self):
         source = self.audio(self.input / "track.flac")
         self.stub("find", f"printf '%s\\0' {shlex.quote(str(source))}\nexit 7")
