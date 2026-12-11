@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-f="/run/user/$(id -u)/rec-loopback.module"
-[[ -f "$f" ]] && pactl unload-module "$(cat "$f")" 2>/dev/null || true
-rm -f "$f" 2>/dev/null || true
+modules="$(pactl list short modules)"
+while IFS=$'\t' read -r index name arguments _; do
+  if [[ "$index" =~ ^[0-9]+$ && "$name" == module-loopback &&
+        "$arguments" =~ (^|[[:space:]])source=rec\.monitor([[:space:]]|$) &&
+        "$arguments" =~ (^|[[:space:]])sink_input_properties=trackrec\.monitor=manual([[:space:]]|$) ]]; then
+    pactl unload-module "$index"
+  fi
+done <<< "$modules"

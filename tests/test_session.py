@@ -20,7 +20,8 @@ import time
 path = Path(os.environ["AUDIO_FIXTURE"])
 state = json.loads(path.read_text())
 args = sys.argv[1:]
-if args[:2] == ["-f", "json"]:
+structured = args[:2] == ["-f", "json"]
+if structured:
     args = args[2:]
 if args == ["info"]:
     print(json.dumps({"server_name": "Fixture", "default_sink_name": "speakers"}))
@@ -29,9 +30,20 @@ elif args == ["get-default-sink"]:
 elif args == ["list", "short", "modules"]:
     for module in state["modules"]:
         print(f'{module["index"]}\t{module["name"]}\t{module["argument"]}\t')
+elif args == ["list", "short", "sinks"]:
+    for sink in state["sinks"]:
+        print(f'{sink["index"]}\t{sink["name"]}')
+elif args == ["list", "short", "sink-inputs"]:
+    for stream in state["sink-inputs"]:
+        print(f'{stream["index"]}\t{stream["sink"]}')
 elif args == ["list", "modules"]:
     print(json.dumps([{k: v for k, v in module.items() if k != "index"}
                       for module in state["modules"]]))
+elif args == ["list", "sink-inputs"] and not structured:
+    for stream in state["sink-inputs"]:
+        print(f'Sink Input #{stream["index"]}')
+        print(f'\tapplication.name = "{stream["properties"]["application.name"]}"')
+        print()
 elif args[0] == "list":
     print(json.dumps(state[args[1]]))
 else:
@@ -366,6 +378,31 @@ class SessionFixture(CommandTest):
 
 
 class SessionTest(SessionFixture):
+    def test_manual_route_matches_literally_and_reports_success(self):
+        self.audio_state["sinks"].append({"name": "rec", "index": 9})
+        self.audio_state["sink-inputs"].append(self.stream(28))
+        for stream, name in zip(self.audio_state["sink-inputs"], ("fixture[1]", "fixture1")):
+            stream["properties"]["application.name"] = name
+        self.fixture.write_text(json.dumps(self.audio_state))
+
+        result = self.command(self.trackrec, "route", "Fixture[1]")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([stream["sink"] for stream in self.current_streams()], [9, 1])
+
+    def test_manual_listen_only_removes_owned_loopbacks(self):
+        self.command(self.trackrec, "listen", "on", check=True)
+        self.command(self.trackrec, "listen", "on", check=True)
+        state = self.load(self.fixture)
+        manual, = state["modules"]
+        self.assertIn("sink_input_properties=trackrec.monitor=manual", manual["argument"])
+        foreign = {"index": 58, "name": "module-loopback", "argument": "source=rec.monitor sink=speakers"}
+        state["modules"].append(foreign)
+        self.fixture.write_text(json.dumps(state))
+
+        self.command(self.trackrec, "listen", "off", check=True)
+        self.command(self.trackrec, "listen", "off", check=True)
+        self.assertEqual(self.load(self.fixture)["modules"], [foreign])
+
     def test_parallel_start_stop_and_restart_with_real_encoder(self):
         first = self.start("--listen")
         self.wait_for_audio()

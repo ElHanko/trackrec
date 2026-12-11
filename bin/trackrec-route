@@ -2,10 +2,10 @@
 set -euo pipefail
 
 pattern="${1:-}"
-[[ -z "$pattern" ]] && { echo "Usage: trackrec-route <pattern>"; exit 1; }
+[[ -z "$pattern" ]] && { echo "Usage: trackrec-route <pattern>" >&2; exit 2; }
 
 if ! pactl list short sinks | awk '{print $2}' | grep -qx "rec"; then
-  echo "rec sink missing (run rec-setup)"
+  echo "rec sink missing (run trackrec setup)" >&2
   exit 2
 fi
 
@@ -13,13 +13,17 @@ ids="$(pactl list short sink-inputs | awk '{print $1}')"
 [[ -z "$ids" ]] && { echo "No active audio streams"; exit 3; }
 
 matched=0
+streams="$(pactl list sink-inputs)"
 for id in $ids; do
-  block="$(pactl list sink-inputs | sed -n "/Sink Input #$id\b/,/^$/p")"
+  block="$(sed -n "/Sink Input #$id\b/,/^$/p" <<< "$streams")"
   hay="$(echo "$block" | sed -n 's/.*\(application.name\|application.process.binary\|media.name\) = "\(.*\)".*/\2/p' | tr '[:upper:]' '[:lower:]')"
-  if echo "$hay" | grep -q "$(echo "$pattern" | tr '[:upper:]' '[:lower:]')"; then
+  if [[ "$hay" == *"${pattern,,}"* ]]; then
     pactl move-sink-input "$id" rec
     matched=$((matched+1))
   fi
 done
 
-[[ "$matched" -eq 0 ]] && { echo "No matches for '$pattern'"; exit 4; }
+if [[ "$matched" -eq 0 ]]; then
+  echo "No matches for '$pattern'" >&2
+  exit 4
+fi
