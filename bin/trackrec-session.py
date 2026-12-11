@@ -35,6 +35,14 @@ def stream_identity(stream):
             properties.get("application.process.id")]
 
 
+def stream_restore_key(stream):
+    client, _, pid = stream_identity(stream)
+    restore_id = stream.get("properties", {}).get("module-stream-restore.id")
+    if client is not None and pid and restore_id:
+        return [client, pid, restore_id]
+    return None
+
+
 def original_volume(stream):
     volume = stream.get("volume", {})
     channels = [name.strip() for name in stream.get("channel_map", "").split(",")]
@@ -165,6 +173,7 @@ class Routing:
         volume = original_volume(stream) if force_volume else []
         self.session["routes"].append({
             "id": sid, "identity": identity, "orig_sink": stream["sink"], "volume": volume,
+            "restore_key": stream_restore_key(stream), "channel_map": stream.get("channel_map"),
         })
         self.save()
         try:
@@ -187,10 +196,11 @@ class Routing:
             sinks = {sink["index"]: sink["name"] for sink in self.list("sinks")}
             for record in self.session["routes"][:]:
                 stream = streams.get(record["id"])
-                if stream is not None and (
-                    (record["identity"] is not None and stream_identity(stream) == record["identity"])
-                    or (record["identity"] is None and sinks.get(stream["sink"]) == "rec")
+                if record["identity"] is not None and (
+                    stream is None or stream_identity(stream) != record["identity"]
                 ):
+                    stream = self.record_replacement_stream(record, streams, sinks)
+                if stream is not None and (record["identity"] is not None or sinks.get(stream["sink"]) == "rec"):
                     try:
                         self.restore_stream(record, stream, sinks)
                     except (ChildStillRunning, CommandTimedOut):
@@ -201,8 +211,30 @@ class Routing:
                                stream_identity(row) == stream_identity(stream)
                                for row in self.list("sink-inputs")):
                             raise
+                    streams.pop(stream["index"])
                 self.session["routes"].remove(record)
                 self.save()
+
+    def record_replacement_stream(self, record, streams, sinks):
+        # A player can recreate its stream while the audio server remembers
+        # our routing and volume changes. Use only the latest matching entry.
+        key = record.get("restore_key")
+        if not key or record is not next(
+            row for row in reversed(self.session["routes"]) if row.get("restore_key") == key
+        ):
+            return None
+        matches = [stream for stream in streams.values() if stream_restore_key(stream) == key]
+        if len(matches) != 1 or sinks.get(matches[0]["sink"]) != "rec":
+            return None
+        stream = matches[0]
+        sid, identity = stream["index"], stream_identity(stream)
+        if any(row["id"] == sid and row["identity"] in (None, identity) for row in self.session["routes"]):
+            return None
+        record.update(id=sid, identity=identity)
+        if record.get("channel_map") != stream.get("channel_map"):
+            record["volume"] = []
+        self.save()
+        return stream
 
     def restore(self):
         deadline = time.monotonic() + 10

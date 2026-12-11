@@ -616,6 +616,65 @@ class SessionTest(SessionFixture):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_restored()
 
+    def test_stop_restores_the_route_inherited_by_the_reopened_player_stream(self):
+        key = "sink-input-by-media-role:video"
+        original, = self.audio_state["sink-inputs"]
+        original["properties"]["module-stream-restore.id"] = key
+        self.fixture.write_text(json.dumps(self.audio_state))
+        self.env["AUDIO_PLAYBACK"] = "Paused"
+        runner = self.start("--listen")
+        self.wait_for_route()
+        replacement = self.stream(28)
+        replacement["properties"]["module-stream-restore.id"] = key
+        replacement["sink"] = 9
+        for channel in replacement["volume"].values():
+            channel["value"] = 65536
+        state = self.load(self.fixture)
+        state["sink-inputs"] = [replacement]
+        temp = self.fixture.with_suffix(".updated")
+        temp.write_text(json.dumps(state))
+        temp.replace(self.fixture)
+        self.until(lambda: (self.load(self.session).get("audio_route") or {}).get("id") == 28)
+
+        failure = self.scratch / "fail-volume"
+        failure.touch()
+        result = self.stop()
+        self.assertIn("set-sink-input-volume 28", result.stderr)
+        self.assertNotEqual(runner.wait(timeout=3), 0)
+        route, = self.load(self.session)["routes"]
+        self.assertEqual((route["id"], route["volume"]), (28, [41000, 42000]))
+        self.assertEqual(self.current_streams()[0]["sink"], original["sink"])
+        failure.unlink()
+
+        result = self.stop()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        replacement["sink"], replacement["volume"] = original["sink"], original["volume"]
+        self.assertEqual(self.current_streams(), [replacement])
+        self.assertEqual(self.load(self.fixture)["modules"], [])
+        self.assertEqual(self.load(self.session)["routes"], [])
+
+    def test_stop_preserves_a_foreign_stream_with_the_same_restore_id(self):
+        key = "sink-input-by-media-role:video"
+        self.audio_state["sink-inputs"][0]["properties"]["module-stream-restore.id"] = key
+        self.fixture.write_text(json.dumps(self.audio_state))
+        self.env["AUDIO_PLAYBACK"] = "Paused"
+        runner = self.start()
+        self.wait_for_route()
+        foreign = self.stream(28, pid=4343)
+        foreign["properties"]["module-stream-restore.id"] = key
+        foreign["sink"] = 9
+        state = self.load(self.fixture)
+        state["sink-inputs"] = [foreign]
+        temp = self.fixture.with_suffix(".updated")
+        temp.write_text(json.dumps(state))
+        temp.replace(self.fixture)
+
+        result = self.stop()
+        self.assertIn("Recording sink rec is still in use", result.stderr)
+        self.assertNotEqual(runner.wait(timeout=3), 0)
+        self.assertEqual(self.current_streams(), [foreign])
+        self.assertEqual(self.load(self.session)["modules"], ["module-null-sink"])
+
     def test_replaced_stream_and_preexisting_audio_modules_are_not_modified(self):
         self.audio_state["sinks"].append({"name": "rec", "index": 9})
         self.audio_state["sources"].append({"name": "rec.monitor", "index": 9})

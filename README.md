@@ -95,7 +95,12 @@ unrelated stream on `rec` prevents capture. `--no-follow` keeps the first
 associated stream for the current player owner.
 
 The session stops following audio streams before restoring their destinations
-and channel volumes. A failed restoration remains in the session journal.
+and channel volumes. A player can recreate its stream at a track change
+while the audio server keeps the previous route to `rec`. TrackRec restores
+the route of a replacement stream when its audio client, process and
+stream-restore ID uniquely match the saved stream. It restores the saved
+channel volumes when the channel map also matches.
+A failed restoration remains in the session journal.
 Run `trackrec stop` again to retry it. A new recording can start after recovery
 has finished. Sinks and loopbacks created by the session are released, while
 existing ones are reused. Stop requests are bounded and report an unconfirmed
