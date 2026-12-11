@@ -41,6 +41,7 @@ Kompatibler Alt-Schalter:
 
 Weitere Optionen:
   BUILD=1               gewähltes Image neu bauen
+  BUILD=0               vorhandene Images verwenden (Standard)
   KEEP_WORK=1           getrennte FLAC-Stems behalten
   KEEP_WAV=1            WAV-Eingaben nicht nach FLAC konvertieren/löschen
   MODEL=...             Audio-Separator-Modell, Standard: htdemucs.yaml
@@ -83,6 +84,13 @@ COPY_TAGS="${COPY_TAGS:-1}"
 STEM_CODEC="${STEM_CODEC:-aac}"
 ONLY_FLAC="${ONLY_FLAC:-0}"
 
+for key in BUILD KEEP_WORK KEEP_WAV COPY_TAGS ONLY_FLAC; do
+  case "${!key}" in
+    0|1) ;;
+    *) echo "$key muss 0 oder 1 sein" >&2; exit 2 ;;
+  esac
+done
+
 # GPU_PROFILE ist der neue Schalter. USE_DEFAULT_IMAGE bleibt kompatibel.
 GPU_PROFILE="${GPU_PROFILE:-${STEM_GPU_PROFILE:-}}"
 if [[ -z "$GPU_PROFILE" ]]; then
@@ -97,7 +105,7 @@ if [[ -z "$GPU_PROFILE" ]]; then
   fi
 fi
 
-RUN_LOG="$BASE/run-$(date +%F_%H%M%S).log"
+RUN_LOG="$BASE/run-$(date +%F_%H%M%S)-$$.log"
 
 PASCAL_IMAGE="${PASCAL_IMAGE:-audio-separator:pascal-cu118}"
 MODERN_IMAGE="${MODERN_IMAGE:-audio-separator:modern-cu124}"
@@ -147,151 +155,15 @@ fi
 # ==========================
 #  Docker Images bauen
 # ==========================
-build_pascal_image() {
-  local build_dir="$BASE/.build/pascal"
-  mkdir -p "$build_dir"
-
-  cat > "$build_dir/Dockerfile" <<'DOCKERFILE'
-FROM nvidia/cuda:11.8.0-base-ubuntu22.04
-
-ENV DEBIAN_FRONTEND=noninteractive
-ENV PIP_NO_CACHE_DIR=1
-
-ARG AUDIO_SEPARATOR_VERSION=0.44.1
-
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    ffmpeg \
-    git \
-    python3 \
-    python3-pip \
-  && rm -rf /var/lib/apt/lists/*
-
-RUN python3 -m pip install --upgrade pip setuptools wheel
-
-# Bewusst konservativer Pascal-/CUDA-11.8-Stack.
-RUN python3 -m pip install "numpy<2"
-
-RUN python3 -m pip install \
-    torch==2.2.2+cu118 \
-    torchvision==0.17.2+cu118 \
-    torchaudio==2.2.2+cu118 \
-    --index-url https://download.pytorch.org/whl/cu118
-
-RUN python3 -m pip install \
-    coloredlogs \
-    flatbuffers \
-    packaging \
-    protobuf \
-    sympy
-
-RUN python3 -m pip install \
-    onnxruntime-gpu \
-    --index-url https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/onnxruntime-cuda-11/pypi/simple/
-
-RUN python3 -m pip install --no-deps \
-    "audio-separator==${AUDIO_SEPARATOR_VERSION}"
-
-RUN python3 -m pip install \
-    "requests>=2" \
-    "librosa>=0.10" \
-    "samplerate==0.1.0" \
-    "six>=1.16" \
-    tqdm \
-    "pydub>=0.25" \
-    "julius>=0.2" \
-    "diffq>=0.2" \
-    "einops>=0.7" \
-    pyyaml \
-    ml_collections \
-    "resampy>=0.4" \
-    "beartype==0.18.5" \
-    "rotary-embedding-torch==0.6.1" \
-    "scipy>=1.13,<1.14" \
-    "soundfile>=0.12" \
-    "demucs==4.0.0"
-
-# Beim Image-Build ist keine GPU verfügbar. Deshalb nur Imports/Versionen prüfen.
-RUN python3 - <<'PY'
-import torch
-import audio_separator
-
-print("PyTorch:", torch.__version__)
-print("CUDA Runtime:", torch.version.cuda)
-print("audio-separator import: OK")
-
-assert torch.__version__.startswith("2.2.2")
-assert torch.version.cuda == "11.8"
-PY
-
-ENTRYPOINT ["audio-separator"]
-DOCKERFILE
-
-  echo "[BUILD] Baue Pascal-Image: $PASCAL_IMAGE"
-  docker build \
-    --build-arg "AUDIO_SEPARATOR_VERSION=$PASCAL_AUDIO_SEPARATOR_VERSION" \
-    -t "$PASCAL_IMAGE" \
-    "$build_dir"
-}
-
-build_modern_image() {
-  local build_dir="$BASE/.build/modern-cu124"
-  mkdir -p "$build_dir"
-
-  cat > "$build_dir/Dockerfile" <<'DOCKERFILE'
-FROM nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04
-
-ENV DEBIAN_FRONTEND=noninteractive
-ENV PIP_NO_CACHE_DIR=1
-
-ARG AUDIO_SEPARATOR_VERSION=0.44.2
-
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    ffmpeg \
-    python3 \
-    python3-pip \
-  && rm -rf /var/lib/apt/lists/*
-
-RUN python3 -m pip install --upgrade pip setuptools wheel
-
-# Fest gepinnter moderner CUDA-12.4-Stack für aktuelle NVIDIA-GPUs.
-RUN python3 -m pip install \
-    torch==2.6.0 \
-    torchvision==0.21.0 \
-    torchaudio==2.6.0 \
-    --index-url https://download.pytorch.org/whl/cu124
-
-# Der bereits installierte Torch-Stack erfüllt torch>=2.3 und wird daher nicht ersetzt.
-RUN python3 -m pip install \
-    "audio-separator[gpu]==${AUDIO_SEPARATOR_VERSION}" \
-    "demucs==4.0.0"
-
-RUN python3 -m pip check
-
-# Beim Image-Build ist keine GPU verfügbar. Deshalb nur Imports/Versionen prüfen.
-RUN python3 - <<'PY'
-import torch
-import audio_separator
-
-print("PyTorch:", torch.__version__)
-print("CUDA Runtime:", torch.version.cuda)
-print("audio-separator import: OK")
-
-assert torch.__version__.startswith("2.6.0")
-assert torch.version.cuda == "12.4"
-PY
-
-ENTRYPOINT ["audio-separator"]
-DOCKERFILE
-
-  echo "[BUILD] Baue modernes Image: $MODERN_IMAGE"
-  docker build \
-    --build-arg "AUDIO_SEPARATOR_VERSION=$MODERN_AUDIO_SEPARATOR_VERSION" \
-    -t "$MODERN_IMAGE" \
-    "$build_dir"
+build_separator_image() {
+  local recipe="$1" version="$2"
+  local context="$BASE/.build/$recipe"
+  if [[ ! -f "$context/Dockerfile" ]]; then
+    error "Dockerfile fehlt: $context/Dockerfile"
+    return 1
+  fi
+  echo "[BUILD] Baue Image: $SEPARATOR_IMAGE"
+  docker build --build-arg "AUDIO_SEPARATOR_VERSION=$version" -t "$SEPARATOR_IMAGE" "$context"
 }
 
 # ==========================
@@ -343,6 +215,7 @@ detect_gpu_profile() {
 need_cmd docker
 
 prepare_separator() {
+  local recipe version
   if [[ "$GPU_PROFILE" == "auto" ]]; then
     GPU_PROFILE="$(detect_gpu_profile)"
   fi
@@ -350,15 +223,13 @@ prepare_separator() {
   case "$GPU_PROFILE" in
     pascal)
       SEPARATOR_IMAGE="$PASCAL_IMAGE"
-      if [[ "$BUILD" -eq 1 ]] || ! docker_image_exists "$SEPARATOR_IMAGE"; then
-        build_pascal_image || exit 1
-      fi
+      recipe=pascal
+      version="$PASCAL_AUDIO_SEPARATOR_VERSION"
       ;;
     modern)
       SEPARATOR_IMAGE="$MODERN_IMAGE"
-      if [[ "$BUILD" -eq 1 ]] || ! docker_image_exists "$SEPARATOR_IMAGE"; then
-        build_modern_image || exit 1
-      fi
+      recipe=modern-cu124
+      version="$MODERN_AUDIO_SEPARATOR_VERSION"
       ;;
     *)
       error "Ungültiges GPU_PROFILE: $GPU_PROFILE (erlaubt: auto, pascal, modern)"
@@ -366,13 +237,20 @@ prepare_separator() {
       ;;
   esac
 
+  if [[ "$BUILD" == 1 ]]; then
+    build_separator_image "$recipe" "$version" || exit 1
+  elif ! docker_image_exists "$SEPARATOR_IMAGE"; then
+    error "Separator-Image fehlt oder ist nicht erreichbar: $SEPARATOR_IMAGE (BUILD=0)"
+    exit 1
+  fi
+
   echo "[INFO] GPU-Profil: $GPU_PROFILE" | tee -a "$RUN_LOG"
   echo "[INFO] Image     : $SEPARATOR_IMAGE" | tee -a "$RUN_LOG"
 
   # ==========================
   #  CUDA-Laufzeittest
   # ==========================
-  docker run --rm \
+  docker run --rm --pull=never \
     --gpus all \
     --entrypoint python3 \
     "$SEPARATOR_IMAGE" \
@@ -397,12 +275,8 @@ raise SystemExit(0 if torch.cuda.is_available() else 1)
 #  Stemgen vorbereiten
 # ==========================
 if ! docker_image_exists "$STEMGEN_IMAGE"; then
-  echo "[PULL] Lade Stemgen-Image: $STEMGEN_IMAGE"
-
-  docker pull "$STEMGEN_IMAGE" || {
-    error "Stemgen-Image konnte nicht geladen werden: $STEMGEN_IMAGE"
-    exit 1
-  }
+  error "Stemgen-Image fehlt oder ist nicht erreichbar: $STEMGEN_IMAGE"
+  exit 1
 fi
 
 case "$STEM_CODEC" in
@@ -423,7 +297,7 @@ fi
 probe_audio_file() {
   local file="$1"
   shift
-  docker run --rm -v "${file%/*}:/output:ro" --entrypoint ffprobe \
+  docker run --rm --pull=never -v "${file%/*}:/output:ro" --entrypoint ffprobe \
     "$STEMGEN_IMAGE" -v error "$@" "/output/${file##*/}"
 }
 
@@ -548,7 +422,7 @@ process_stem() (
   fi
   staged_file="$staging/${out##*/}"
 
-  if ! docker run --rm \
+  if ! docker run --rm --pull=never \
     --gpus all \
     -v "$INPUT:/input:ro" \
     -v "$stemdir:/output" \
@@ -571,7 +445,7 @@ process_stem() (
     fi
   done
 
-  if ! docker run --rm \
+  if ! docker run --rm --pull=never \
     -v "$INPUT:/input:ro" \
     -v "$stemdir:/stems:ro" \
     -v "$staging:/output" \

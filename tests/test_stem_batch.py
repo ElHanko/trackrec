@@ -17,6 +17,8 @@ args = sys.argv[1:]
 with Path(os.environ["DOCKER_CALLS"]).open("a") as log:
     print(json.dumps(args), file=log)
 if args[:2] == ["image", "inspect"]:
+    raise SystemExit(int(args[2] == os.environ.get("TEST_MISSING_IMAGE")))
+if args[0] == "build":
     raise SystemExit(0)
 if args[0] != "run":
     raise SystemExit("Unexpected Docker operation")
@@ -88,6 +90,38 @@ class StemBatchTest(CommandTest):
 
     def stems(self):
         return self.command(self.batch, "--input-dir", self.input, "--output-dir", self.output)
+
+    def test_build_zero_requires_local_images_for_both_profiles(self):
+        self.audio(self.input / "fixture.flac")
+        for profile, image in (("pascal", "audio-separator:pascal-cu118"),
+                               ("modern", "audio-separator:modern-cu124"),
+                               ("modern", "aclmb/stemgen:v0.4.0-cuda")):
+            with self.subTest(profile=profile, image=image):
+                self.env.update(GPU_PROFILE=profile, TEST_MISSING_IMAGE=image)
+                self.calls_file.unlink(missing_ok=True)
+                result = self.stems()
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(image, result.stderr)
+                self.assertTrue(all(call[:2] == ["image", "inspect"] for call in self.docker_calls()))
+
+    def test_explicit_build_selects_the_versioned_recipe_for_each_profile(self):
+        build_dir = self.scratch / ".build"
+        shutil.copytree(ROOT / "scripts/.build", build_dir)
+        self.audio(self.input / "fixture.flac")
+        for profile, recipe, version in (("pascal", "pascal", "0.44.1"),
+                                         ("modern", "modern-cu124", "0.44.2")):
+            with self.subTest(profile=profile):
+                path = build_dir / recipe / "Dockerfile"
+                before = path.read_bytes()
+                self.env.update(GPU_PROFILE=profile, BUILD="1")
+                result = self.stems()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                build = next(call for call in self.docker_calls() if call[0] == "build")
+                self.assertEqual(build[-1], str(path.parent))
+                self.assertIn(f"AUDIO_SEPARATOR_VERSION={version}", build)
+                self.assertEqual(path.read_bytes(), before)
+                self.calls_file.unlink()
+                (self.output / "fixture.stem.mp4").unlink()
 
     def docker_calls(self):
         return [json.loads(row) for row in self.calls_file.read_text(encoding="utf-8").splitlines()]

@@ -26,10 +26,14 @@ RUN python3 -m pip install \
   torchaudio==2.6.0 \
   --index-url https://download.pytorch.org/whl/cu124
 
-# Der installierte PyTorch-Stack erfüllt torch>=2.3.
-RUN python3 -m pip install \
+# ONNX Runtime 1.20.x matches CUDA 12.x and cuDNN 9. Newer releases
+# from PyPI can require newer CUDA runtimes than this image provides.
+RUN printf '%s\n' 'torch==2.6.0' 'torchvision==0.21.0' 'torchaudio==2.6.0' \
+    'onnxruntime-gpu==1.20.2' > /tmp/trackrec-constraints.txt \
+  && python3 -m pip install -c /tmp/trackrec-constraints.txt \
   "audio-separator[gpu]==${AUDIO_SEPARATOR_VERSION}" \
-  "demucs==4.0.0"
+  "demucs==4.0.0" \
+  && rm -f /tmp/trackrec-constraints.txt
 
 RUN python3 -m pip check
 
