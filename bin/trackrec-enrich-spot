@@ -18,9 +18,9 @@ Examples:
   trackrec-enrich "$HOME/recordings/Artist - Track.flac" --write --force
 
 Notes:
-- Reads SPOTIFY_URL from files and enriches tags via Spotify Web API.
+- Reads the recording source (or legacy SPOTIFY_URL) and resolves Spotify tracks.
 - Needs SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET (env) unless passed via flags.
-- Batch mode: token is fetched once and reused.
+- The batch fetches a token on the first required lookup and reuses it.
 
 Options are forwarded to the tagger:
   --spotify-client-id <id>
@@ -106,30 +106,9 @@ if [[ ${#paths[@]} -eq 0 ]]; then
   paths+=("$default_outdir")
 fi
 
-files=()
-
-add_file() {
-  local f="$1"
-  [[ -f "$f" ]] || return 0
-  case "${f,,}" in
-    *.flac|*.mp3|*.ogg|*.opus|*.m4a) files+=("$f");;
-  esac
-}
-
-# expand paths
-for p in "${paths[@]}"; do
-  if [[ -d "$p" ]]; then
-    while IFS= read -r -d '' f; do
-      add_file "$f"
-    done < <(find "$p" -type f \( -iname '*.flac' -o -iname '*.mp3' -o -iname '*.ogg' -o -iname '*.opus' -o -iname '*.m4a' \) -print0 | sort -z)
-  else
-    add_file "$p"
-  fi
+for i in "${!paths[@]}"; do
+  # Prefix option-like relative paths so argparse always sees a path here.
+  [[ "${paths[i]}" != -* ]] || paths[i]="./${paths[i]}"
 done
 
-if [[ ${#files[@]} -eq 0 ]]; then
-  echo "No supported audio files found in: ${paths[*]}" >&2
-  exit 2
-fi
-
-exec python3 -B "$TAGGER" "${files[@]}" "${forward[@]}"
+exec python3 -B "$TAGGER" "${paths[@]}" "${forward[@]}"

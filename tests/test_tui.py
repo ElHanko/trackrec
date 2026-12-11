@@ -1,5 +1,6 @@
 import importlib.machinery
 import importlib.util
+import json
 import os
 from pathlib import Path
 import sys
@@ -62,3 +63,19 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
             marker.touch()
             await app.read_output_task
             await pilot.press("q")
+
+    async def test_enrichment_uses_existing_command_and_configured_flags(self):
+        outdir = self.directory / "fixture music"
+        self.config.write_text(f'TRACKREC_OUTDIR="{outdir}"\nTRACKREC_TUI_ENABLE_ENRICH=1\n'
+                               "TRACKREC_ENRICH_WRITE=1\nTRACKREC_ENRICH_SET_DATE=1\nTRACKREC_ENRICH_DJ=1\n")
+        helper = self.directory / "enrich-helper"
+        helper.write_text("#!/usr/bin/env python3\nimport json, sys\nfrom pathlib import Path\n"
+                          "Path(__file__).with_suffix('.json').write_text(json.dumps(sys.argv[1:]))\n")
+        helper.chmod(0o755)
+        self.module.TRACKREC_ENRICH = helper
+        app = self.module.TrackrecTUI()
+        async with app.run_test() as pilot:
+            await pilot.press("e")
+            await app.read_output_task
+            self.assertEqual(json.loads(helper.with_suffix(".json").read_text()),
+                             [str(outdir), "--write", "--set-date", "--dj"])

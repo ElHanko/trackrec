@@ -100,6 +100,8 @@ ENRICH_TOOLS=(
   trackrec-enrich
   trackrec-enrich-spot
   trackrec-enrich-spot.py
+  trackrec_metadata.py
+  trackrec_tags.py
 )
 
 ALL_TOOLS=("${CORE_TOOLS[@]}")

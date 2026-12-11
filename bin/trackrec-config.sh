@@ -5,6 +5,9 @@ load_trackrec_config() {
   while IFS= read -r assignment; do
     [[ -n "$assignment" ]] || continue
     key="${assignment%%=*}"
+    if [[ "${2:-}" == credentials && -z "${assignment#*=}" ]]; then
+      continue
+    fi
     printf -v "$key" '%s' "${assignment#*=}"
     if [[ "${2:-}" == credentials ]]; then
       export "$key"
