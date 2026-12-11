@@ -193,7 +193,16 @@ the job finishes. The TUI retains the ten most recent log messages.
 
 ```
 trackrec enrich recordings/ --write
+trackrec enrich --provider musicbrainz recordings/ --dump
 ```
+
+Install enrichment with `./install.sh --with-enrich`. TrackRec uses Spotify
+by default. Set `TRACKREC_ENRICH_PROVIDER=musicbrainz` in the TrackRec
+configuration to select MusicBrainz for the CLI and TUI. An explicit
+`--provider spotify` or `--provider musicbrainz` overrides that setting.
+Each invocation uses the selected provider.
+
+## Spotify
 
 Put `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` in the private
 `~/.config/trackrec/.env` file created by `--with-enrich`, or supply them
@@ -203,7 +212,7 @@ The compatibility flags can expose a credential in the invoking process's
 command line. They override the other inputs, and the wrapper passes
 credentials to the backend in its environment.
 
-`trackrec enrich` and the TUI use the optional Spotify adapter. It checks
+`trackrec enrich` uses the Spotify adapter when selected. The adapter checks
 `TRACKREC_SOURCE_URL` and falls back to historical `SPOTIFY_URL` spellings
 when the neutral tag is absent. Accepted references use `spotify:track:<id>`
 or a supported `open.spotify.com` track path with a 22-character ID.
@@ -224,12 +233,52 @@ one token refresh. A rate limit with a wait longer than 60 seconds ends
 the run and reports the server's delay. Optional Spotify endpoints can
 return unavailable fields, including genres and audio features.
 
+## MusicBrainz
+
+The MusicBrainz adapter uses public read requests without credentials.
+It sends title, artist or identifiers needed for the lookup. CLI and TUI
+instances sharing the same user runtime directory space requests at least
+one second apart, including retries. Use `--sleep` to increase the interval.
+A bounded in-memory cache reuses responses during the batch. Service
+errors and network failures get bounded retries. [MusicBrainz API](https://musicbrainz.org/doc/MusicBrainz_API) ·
+[Rate limiting and application identification](https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting)
+
+Use `--dump` to inspect the recording, release and track decision before
+writing. TrackRec accepts an existing MusicBrainz recording, release or
+release-track ID after checking the relevant links. An ISRC lookup must
+identify one recording and agree with any available title and artist
+hints. A text lookup needs an unambiguous title and artist match with
+duration within one second. A search score is never used as proof, and
+multiple plausible recordings leave the file untouched. A track's version
+details, such as a Radio Edit or Extended Mix, are part of the title
+comparison. [MusicBrainz recording search fields](https://musicbrainz.org/doc/MusicBrainz_API/Search#Recording)
+
+An exact recording can supply recording tags while several editions
+remain possible. TrackRec writes album, album artist, release date, label,
+catalogue number and release MBIDs after verifying one release. Track
+and disc number and the release-track MBID require one position on that
+release. The original source tag, Spotify identifiers and embedded covers
+are preserved. `--force` follows the same match rules as the preview.
+The existing `--set-genre` flag opts into community genres. MusicBrainz
+enrichment does not obtain BPM or keys. [MusicBrainz release model](https://musicbrainz.org/doc/Release) ·
+[Picard tag mappings](https://picard-docs.musicbrainz.org/en/latest/appendices/tag_mapping.html)
+
+The public MusicBrainz web service is free for non-commercial use.
+MetaBrainz offers plans for commercial access. Core catalogue data is CC0.
+Supplementary data, including the association of a genre with a recording,
+uses CC BY-NC-SA 3.0. Cover Art Archive images have rights held by their
+respective owners. TrackRec preserves embedded artwork. Cover downloads
+are deferred. [API service terms](https://musicbrainz.org/doc/MusicBrainz_API) ·
+[MusicBrainz data licence](https://musicbrainz.org/doc/About/Data_License) ·
+[Data categories](https://musicbrainz.org/doc/MusicBrainz_Database#Supplementary_data) ·
+[Cover Art Archive](https://coverartarchive.org/)
+
 ## Metadata fields and file formats
 
 The common tag layer supports title, artist, album artist, album, release date,
-track and disc number, genre, ISRC, BPM, initial key, provider identifiers and
-JPEG or PNG covers. It stores free-form tags and field provenance in each
-format's native tag system.
+track and disc number, genre, ISRC, label, catalogue number, BPM, initial key,
+provider identifiers and JPEG or PNG covers. It stores free-form tags and
+field provenance in each format's native tag system.
 
 | Audio | Tag storage and limits |
 |---|---|
@@ -260,10 +309,11 @@ match and checks the requested ID for direct lookups.
 An omitted field is unknown. A returned `None` marks it unavailable for
 that provider and ID. Both leave existing tags intact. `TRACKREC_METADATA`
 records the source of each written field and explicitly unavailable fields
-for an evaluated ID. Providers can distinguish authentication failures,
-temporary failures and rate limits with the shared exception types.
-Spotify implements lookup by track reference. Search and additional providers
-can use the same contract in a later phase.
+for an evaluated ID. MusicBrainz also attributes fields written from an exact
+release or release track to that entity. Providers can distinguish
+authentication failures, temporary failures and rate limits with the shared
+exception types. Spotify implements lookup by track reference. MusicBrainz
+uses the same contract for lookup and search.
 
 ---
 
