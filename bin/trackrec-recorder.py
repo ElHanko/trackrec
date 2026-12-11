@@ -16,6 +16,7 @@ import time
 from dbus.mainloop.glib import DBusGMainLoop
 import dbus
 from gi.repository import GLib
+from trackrec_identity import SOURCE_URL_TAG, SPOTIFY_URL_TAG, spotify_track_id
 from trackrec_runtime import (
     checked_output, inherited_lock, process_identity, read_json, start_child, state_directory,
     write_json,
@@ -596,7 +597,9 @@ class Recorder:
         if md["album"]:
             cmd += ["-metadata", f"ALBUM={md['album']}"]
         if md["url"]:
-            cmd += ["-metadata", f"SPOTIFY_URL={md['url']}"]
+            cmd += ["-metadata", f"{SOURCE_URL_TAG}={md['url']}"]
+            if spotify_track_id(md["url"]):
+                cmd += ["-metadata", f"{SPOTIFY_URL_TAG}={md['url']}"]
         if md["tracknumber"]:
             cmd += ["-metadata", f"TRACKNUMBER={md['tracknumber']}"]
         if md["discnumber"]:

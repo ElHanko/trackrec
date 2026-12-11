@@ -88,10 +88,11 @@ exec {quote(FFPROBE)} "$@"
         self.assertEqual(runner.wait(timeout=3), 0)
         saved, = self.input.glob("*.flac")
         self.assertEqual(saved.name, "Fixture - Track 2.flac")
-        tags = self.command(FFPROBE, "-v", "error", "-show_entries", "format_tags=title,SPOTIFY_URL",
+        tags = self.command(FFPROBE, "-v", "error", "-show_entries",
+                            "format_tags=title,TRACKREC_SOURCE_URL,SPOTIFY_URL",
                             "-of", "json", saved, check=True)
         self.assertEqual({key.lower(): value for key, value in json.loads(tags.stdout)["format"]["tags"].items()},
-                         {"title": "Track 2", "spotify_url": "fixture:track:2"})
+                         {"title": "Track 2", "trackrec_source_url": "fixture:track:2"})
 
     def test_pause_resume_and_seek_keep_separate_unindexed_segments(self):
         self.prepared_capture()
@@ -112,6 +113,20 @@ exec {quote(FFPROBE)} "$@"
         self.wait_state(LAST_END_REASON="stop", LAST_RESULT="PARTIAL")
         self.assertEqual(len(list(self.input.glob("*.flac"))), 3)
         self.assertFalse((self.input / ".spotify_index").exists())
+
+    def test_mp3_recording_keeps_the_qualified_spotify_source_alias(self):
+        source = "spotify:track:" + "0" * 22
+        self.notify({"Metadata": self.metadata(1, **{"xesam:url": source}), "Position": 0})
+        runner = self.start("--format", "mp3")
+        self.wait_for_audio()
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(runner.wait(timeout=3), 0)
+        saved, = self.input.glob("*.mp3")
+        tags = self.command(FFPROBE, "-v", "error", "-show_entries",
+                            "format_tags=TRACKREC_SOURCE_URL,SPOTIFY_URL",
+                            "-of", "json", saved, check=True)
+        found = {key.lower(): value for key, value in json.loads(tags.stdout)["format"]["tags"].items()}
+        self.assertEqual(found, {"trackrec_source_url": source, "spotify_url": source})
 
     def test_play_signal_before_metadata_waits_for_the_new_track(self):
         self.set_track(1, playback="Paused", announce=False)

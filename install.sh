@@ -79,6 +79,7 @@ CORE_TOOLS=(
   trackrec-route
   trackrec-run
   trackrec-session.py
+  trackrec_identity.py
   trackrec_runtime.py
   trackrec_config.py
   trackrec-config.sh
