@@ -27,9 +27,11 @@ CORE_TOOLS=(
 
 ENRICH_TOOLS=(
   trackrec-enrich
+  trackrec-enrich-musicbrainz.py
   trackrec-enrich-spot
   trackrec-enrich-spot.py
   trackrec_metadata.py
+  trackrec_musicbrainz.py
   trackrec_tags.py
 )
 

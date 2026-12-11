@@ -98,9 +98,11 @@ WRAPPER_TOOLS=(
 
 ENRICH_TOOLS=(
   trackrec-enrich
+  trackrec-enrich-musicbrainz.py
   trackrec-enrich-spot
   trackrec-enrich-spot.py
   trackrec_metadata.py
+  trackrec_musicbrainz.py
   trackrec_tags.py
 )
 
@@ -195,7 +197,7 @@ defaults=(
   TRACKREC_STEM_MODE=off TRACKREC_STEM_CMD= TRACKREC_STEM_REMOTE_HOST= TRACKREC_STEM_REMOTE_BASE=
 )
 if [[ "$WITH_ENRICH" -eq 1 ]]; then
-  defaults+=(TRACKREC_ENRICH_WRITE=1 TRACKREC_ENRICH_FORCE=0 TRACKREC_ENRICH_SET_YEAR=1
+  defaults+=(TRACKREC_ENRICH_PROVIDER=spotify TRACKREC_ENRICH_WRITE=1 TRACKREC_ENRICH_FORCE=0 TRACKREC_ENRICH_SET_YEAR=1
             TRACKREC_ENRICH_SET_DATE=0 TRACKREC_ENRICH_SET_GENRE=0 TRACKREC_ENRICH_DJ=0)
 fi
 updates=("TRACKREC_TUI_ENABLE_ENRICH=$WITH_ENRICH")

@@ -133,6 +133,7 @@ class TrackrecTUI(App):
 
         if self.enrich_enabled():
             preferred_order.extend([
+                "TRACKREC_ENRICH_PROVIDER",
                 "TRACKREC_ENRICH_WRITE",
                 "TRACKREC_ENRICH_FORCE",
                 "TRACKREC_ENRICH_SET_YEAR",
@@ -368,6 +369,9 @@ class TrackrecTUI(App):
 
         outdir = expand_home(self.config.get("TRACKREC_OUTDIR") or "~/recordings")
         cmd = [str(TRACKREC_ENRICH), outdir]
+        provider = self.config.get("TRACKREC_ENRICH_PROVIDER", "")
+        if provider:
+            cmd.extend(("--provider", provider))
 
         if self.config.get("TRACKREC_ENRICH_WRITE", "0") == "1":
             cmd.append("--write")
@@ -384,7 +388,7 @@ class TrackrecTUI(App):
         if self.config.get("TRACKREC_ENRICH_SET_GENRE", "0") == "1":
             cmd.append("--set-genre")
 
-        if self.config.get("TRACKREC_ENRICH_DJ", "0") == "1":
+        if provider != "musicbrainz" and self.config.get("TRACKREC_ENRICH_DJ", "0") == "1":
             cmd.append("--dj")
 
         self.log_line(f"$ {' '.join(cmd)}")

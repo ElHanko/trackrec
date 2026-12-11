@@ -48,8 +48,7 @@ case "$cmd" in
     exec "$SCRIPT_DIR/trackrec-stem" "$@"
     ;;
   enrich)
-    if [[ ! -x "$SCRIPT_DIR/trackrec-enrich" || ! -x "$SCRIPT_DIR/trackrec-enrich-spot" ||
-          ! -f "$SCRIPT_DIR/trackrec-enrich-spot.py" ]]; then
+    if [[ ! -x "$SCRIPT_DIR/trackrec-enrich" ]]; then
       echo "trackrec enrich is not installed." >&2
       echo "Reinstall with: ./install.sh --with-enrich" >&2
       exit 2

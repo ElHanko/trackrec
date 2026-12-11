@@ -79,3 +79,20 @@ class TuiTest(unittest.IsolatedAsyncioTestCase):
             await app.read_output_task
             self.assertEqual(json.loads(helper.with_suffix(".json").read_text()),
                              [str(outdir), "--write", "--set-date", "--dj"])
+
+    async def test_enrichment_passes_the_explicit_musicbrainz_selection(self):
+        outdir = self.directory / "fixture music"
+        self.config.write_text(f'TRACKREC_OUTDIR="{outdir}"\nTRACKREC_TUI_ENABLE_ENRICH=1\n'
+                               "TRACKREC_ENRICH_PROVIDER=musicbrainz\n"
+                               "TRACKREC_ENRICH_SET_GENRE=1\nTRACKREC_ENRICH_DJ=1\n")
+        helper = self.directory / "enrich-helper"
+        helper.write_text("#!/usr/bin/env python3\nimport json, sys\nfrom pathlib import Path\n"
+                          "Path(__file__).with_suffix('.json').write_text(json.dumps(sys.argv[1:]))\n")
+        helper.chmod(0o755)
+        self.module.TRACKREC_ENRICH = helper
+        app = self.module.TrackrecTUI()
+        async with app.run_test() as pilot:
+            await pilot.press("e")
+            await app.read_output_task
+            self.assertEqual(json.loads(helper.with_suffix(".json").read_text()),
+                             [str(outdir), "--provider", "musicbrainz", "--set-genre"])

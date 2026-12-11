@@ -190,10 +190,8 @@ write_entry normalize-dj 'Normalize DJ' 'Normalize recordings with DJ preset and
 write_entry stop 'Stop Recording' 'Stop running trackrec recorder' process-stop
 write_entry listen-on 'Monitoring On' 'Enable trackrec monitoring loopback' audio-volume-high
 write_entry listen-off 'Monitoring Off' 'Disable trackrec monitoring loopback' audio-volume-muted
-if [[ -x "$USER_HOME/.local/lib/trackrec/trackrec-enrich" &&
-      -x "$USER_HOME/.local/lib/trackrec/trackrec-enrich-spot" &&
-      -f "$USER_HOME/.local/lib/trackrec/trackrec-enrich-spot.py" ]]; then
-  write_entry enrich-recordings 'Enrich Recordings' 'Enrich recordings with Spotify metadata' audio-tape
+if [[ -x "$USER_HOME/.local/lib/trackrec/trackrec-enrich" ]]; then
+  write_entry enrich-recordings 'Enrich Recordings' 'Enrich recordings with the configured metadata provider' audio-tape
 else
   rm -f -- "$APP_DIR/trackrec-enrich-recordings.desktop" "$LAUNCHER_DIR/enrich-recordings.sh"
 fi
