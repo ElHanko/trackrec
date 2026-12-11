@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+command -v python3 >/dev/null 2>&1 || { echo "Missing command: python3" >&2; exit 3; }
+
 USER_HOME="${HOME}"
 
 APP_DIR="$USER_HOME/.local/share/applications"
@@ -33,7 +35,7 @@ cat > "$MENU_DIR/trackrec.menu" <<'EOD'
       <Directory>trackrec.directory</Directory>
 
       <Include>
-        <Category>Trackrec</Category>
+        <Category>X-Trackrec</Category>
       </Include>
     </Menu>
   </Menu>
@@ -156,112 +158,46 @@ chmod 755 \
 # Desktop entries
 # -------------------------------
 
-cat > "$APP_DIR/trackrec-spotify-record.desktop" <<EOD
+# Desktop Entry quoting applies before Exec argument quoting.
+escaped_launcher_dir="$(python3 -B - "$LAUNCHER_DIR" <<'PYTHON'
+import sys
+path = sys.argv[1]
+path = "".join("\\" + c if c in '\\"`$' else c for c in path)
+print(path.replace("\\", "\\\\").replace("%", "%%"))
+PYTHON
+)"
+
+write_entry() {
+  local tool="$1" name="$2" comment="$3" icon="$4"
+  cat > "$APP_DIR/trackrec-$tool.desktop" <<ENTRY
 [Desktop Entry]
 Version=1.0
 Type=Application
-Name=Trackrec Spotify Record
-Comment=Start recording Spotify with trackrec
-Exec=$LAUNCHER_DIR/spotify-record.sh
-Icon=media-record
+Name=Trackrec $name
+Comment=$comment
+Exec="$escaped_launcher_dir/$tool.sh"
+Icon=$icon
 Terminal=true
-Categories=Trackrec;
-EOD
+Categories=X-Trackrec;
+ENTRY
+  chmod 644 "$APP_DIR/trackrec-$tool.desktop"
+}
 
-cat > "$APP_DIR/trackrec-status-watch.desktop" <<EOD
-[Desktop Entry]
-Version=1.0
-Type=Application
-Name=Trackrec Status Watch
-Comment=Watch live trackrec status
-Exec=$LAUNCHER_DIR/status-watch.sh
-Icon=utilities-system-monitor
-Terminal=true
-Categories=Trackrec;
-EOD
-
-cat > "$APP_DIR/trackrec-tui.desktop" <<EOD
-[Desktop Entry]
-Version=1.0
-Type=Application
-Name=Trackrec TUI
-Comment=Open the trackrec terminal interface
-Exec=$LAUNCHER_DIR/tui.sh
-Icon=utilities-terminal
-Terminal=true
-Categories=Trackrec;
-EOD
-
-cat > "$APP_DIR/trackrec-enrich-recordings.desktop" <<EOD
-[Desktop Entry]
-Version=1.0
-Type=Application
-Name=Trackrec Enrich Recordings
-Comment=Enrich recordings with Spotify metadata
-Exec=$LAUNCHER_DIR/enrich-recordings.sh
-Icon=media-tape
-Terminal=true
-Categories=Trackrec;
-EOD
-
-cat > "$APP_DIR/trackrec-normalize-dj.desktop" <<EOD
-[Desktop Entry]
-Version=1.0
-Type=Application
-Name=Trackrec Normalize DJ
-Comment=Normalize recordings with DJ preset and DJ suffix
-Exec=$LAUNCHER_DIR/normalize-dj.sh
-Icon=audio-x-generic
-Terminal=true
-Categories=Trackrec;
-EOD
-
-cat > "$APP_DIR/trackrec-stop.desktop" <<EOD
-[Desktop Entry]
-Version=1.0
-Type=Application
-Name=Trackrec Stop Recording
-Comment=Stop running trackrec recorder
-Exec=$LAUNCHER_DIR/stop.sh
-Icon=media-playback-stop
-Terminal=true
-Categories=Trackrec;
-EOD
-
-cat > "$APP_DIR/trackrec-listen-on.desktop" <<EOD
-[Desktop Entry]
-Version=1.0
-Type=Application
-Name=Trackrec Monitoring On
-Comment=Enable trackrec monitoring loopback
-Exec=$LAUNCHER_DIR/listen-on.sh
-Icon=audio-volume-high
-Terminal=true
-Categories=Trackrec;
-EOD
-
-cat > "$APP_DIR/trackrec-listen-off.desktop" <<EOD
-[Desktop Entry]
-Version=1.0
-Type=Application
-Name=Trackrec Monitoring Off
-Comment=Disable trackrec monitoring loopback
-Exec=$LAUNCHER_DIR/listen-off.sh
-Icon=audio-volume-muted
-Terminal=true
-Categories=Trackrec;
-EOD
-
-chmod 644 \
-  "$APP_DIR/trackrec-spotify-record.desktop" \
-  "$APP_DIR/trackrec-status-watch.desktop" \
-  "$APP_DIR/trackrec-tui.desktop" \
-  "$APP_DIR/trackrec-enrich-recordings.desktop" \
-  "$APP_DIR/trackrec-normalize-dj.desktop" \
-  "$APP_DIR/trackrec-stop.desktop" \
-  "$APP_DIR/trackrec-listen-on.desktop" \
-  "$APP_DIR/trackrec-listen-off.desktop" \
-  "$DIR_DIR/trackrec.directory"
+write_entry spotify-record 'Spotify Record' 'Start recording Spotify with trackrec' media-record
+write_entry status-watch 'Status Watch' 'Watch live trackrec status' utilities-system-monitor
+write_entry tui TUI 'Open the trackrec terminal interface' utilities-terminal
+write_entry normalize-dj 'Normalize DJ' 'Normalize recordings with DJ preset and DJ suffix' audio-x-generic
+write_entry stop 'Stop Recording' 'Stop running trackrec recorder' process-stop
+write_entry listen-on 'Monitoring On' 'Enable trackrec monitoring loopback' audio-volume-high
+write_entry listen-off 'Monitoring Off' 'Disable trackrec monitoring loopback' audio-volume-muted
+if [[ -x "$USER_HOME/.local/lib/trackrec/trackrec-enrich" &&
+      -x "$USER_HOME/.local/lib/trackrec/trackrec-enrich-spot" &&
+      -f "$USER_HOME/.local/lib/trackrec/trackrec-enrich-spot.py" ]]; then
+  write_entry enrich-recordings 'Enrich Recordings' 'Enrich recordings with Spotify metadata' audio-tape
+else
+  rm -f -- "$APP_DIR/trackrec-enrich-recordings.desktop" "$LAUNCHER_DIR/enrich-recordings.sh"
+fi
+chmod 644 "$DIR_DIR/trackrec.directory"
 
 echo
 echo "Trackrec XFCE menu installed."

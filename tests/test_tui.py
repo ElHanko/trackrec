@@ -1,0 +1,64 @@
+import importlib.machinery
+import importlib.util
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from support import ROOT
+
+
+@unittest.skipUnless(importlib.util.find_spec("textual"), "requires Textual")
+class TuiTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="trackrec-tui-", dir="/tmp")
+        self.addCleanup(scratch.cleanup)
+        self.directory = Path(scratch.name)
+        self.config = self.directory / "trackrec.conf"
+        self.config.write_text('TRACKREC_OUTDIR="~/music"\nTRACKREC_TUI_ENABLE_ENRICH=1 # optional flag\n'
+                               'TRACKREC_STEM_MODE=local\nTRACKREC_STEM_CMD=fixture\n')
+        env = patch.dict(os.environ, XDG_RUNTIME_DIR=scratch.name, PYTHONDONTWRITEBYTECODE="1")
+        env.start()
+        self.addCleanup(env.stop)
+        loader = importlib.machinery.SourceFileLoader("trackrec_tui_test", str(ROOT / "bin/trackrec-tui"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        self.module = importlib.util.module_from_spec(spec)
+        with patch.object(sys, "path", [str(ROOT / "bin"), *sys.path]), patch.object(sys, "dont_write_bytecode", True):
+            loader.exec_module(self.module)
+        self.module.CONFIG_FILE = self.config
+
+    async def test_edit_and_save_keeps_hidden_setting_and_literal_path(self):
+        from textual.widgets import Input
+
+        app = self.module.TrackrecTUI()
+        value = "~/music & # ' \" $cash"
+        async with app.run_test() as pilot:
+            await pilot.press("c", "e")
+            app.screen.query_one(Input).value = value
+            await pilot.press("enter")
+            await pilot.pause()
+            await pilot.press("s", "q")
+            self.assertEqual(self.module.load_config(self.config)["TRACKREC_OUTDIR"], value)
+            self.assertEqual(self.module.load_config(self.config)["TRACKREC_TUI_ENABLE_ENRICH"], "1")
+            self.assertIn("TRACKREC_TUI_ENABLE_ENRICH=1 # optional flag", self.config.read_text())
+
+    async def test_quit_waits_for_post_processing_and_log_is_bounded(self):
+        marker = self.directory / "finish"
+        helper = self.directory / "stem-helper"
+        helper.write_text('#!/bin/sh\nwhile [ ! -e "${0%/*}/finish" ]; do sleep 0.02; done\n')
+        helper.chmod(0o755)
+        self.addCleanup(marker.touch, exist_ok=True)
+        self.module.TRACKREC_STEM = helper
+        app = self.module.TrackrecTUI()
+        async with app.run_test() as pilot:
+            for line in range(50):
+                app.log_line(str(line))
+            self.assertEqual(list(app.log_lines), [str(line) for line in range(40, 50)])
+            await pilot.press("m", "q")
+            self.assertIsNone(app.process.returncode)
+            self.assertIn("wait for stem to finish before quitting", app.log_lines)
+            marker.touch()
+            await app.read_output_task
+            await pilot.press("q")

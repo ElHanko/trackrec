@@ -41,59 +41,24 @@ USAGE
 
 need_cmd() { command -v "$1" >/dev/null 2>&1 || { echo "Missing command: $1" >&2; exit 3; }; }
 
-# Load the private Trackrec .env if present
-load_env() {
-  local f="$HOME/.config/trackrec/.env"
-  if [[ -f "$f" ]]; then
-    set -a
-    # shellcheck disable=SC1090
-    source "$f"
-    set +a
-  fi
-  return 0
-}
-
-# Load TRACKREC_* defaults from config (optional)
-load_trackrec_conf() {
-  local cfg="$HOME/.config/trackrec/trackrec.conf"
-  [[ -f "$cfg" ]] || return 0
-
-  local line
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line#"${line%%[![:space:]]*}"}"
-    line="${line%"${line##*[![:space:]]}"}"
-    [[ -z "$line" ]] && continue
-    [[ "$line" =~ ^# ]] && continue
-    if [[ "$line" =~ ^TRACKREC_[A-Z0-9_]+= ]]; then
-      eval "$line"
-    fi
-  done < "$cfg"
-}
-
-need_cmd python3
-
-TAGGER="$HOME/.local/bin/trackrec/trackrec-enrich-spot.py"
-
-if [[ ! -x "$TAGGER" ]]; then
-  if [[ -x "$(dirname "$0")/trackrec-enrich-spot.py" ]]; then
-    TAGGER="$(dirname "$0")/trackrec-enrich-spot.py"
-  elif command -v trackrec-enrich-spot.py >/dev/null 2>&1; then
-    TAGGER="$(command -v trackrec-enrich-spot.py)"
-  else
-    echo "Missing command: trackrec-enrich-spot.py" >&2
-    exit 3
-  fi
+if [[ $# -eq 1 && ( "$1" == --help || "$1" == -h ) ]]; then
+  usage
+  exit 0
 fi
 
-load_env
-load_trackrec_conf
+need_cmd python3
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+# shellcheck source=bin/trackrec-config.sh
+source "$SCRIPT_DIR/trackrec-config.sh"
+load_trackrec_config "$HOME/.config/trackrec/trackrec.conf"
+load_trackrec_config "$HOME/.config/trackrec/.env" credentials
+
+TAGGER="$SCRIPT_DIR/trackrec-enrich-spot.py"
+[[ -f "$TAGGER" ]] || { echo "Missing command: trackrec-enrich-spot.py" >&2; exit 3; }
 
 # Determine default recordings dir if no paths are given
 default_outdir="${TRACKREC_OUTDIR:-}"
-
-# expand ~ and $HOME
-default_outdir="${default_outdir/#\~/$HOME}"
-default_outdir="${default_outdir//\$HOME/$HOME}"
 
 # fallback only if config not set
 if [[ -z "$default_outdir" ]]; then
@@ -107,9 +72,20 @@ forward=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0;;
+    --spotify-client-id|--spotify-client-secret)
+      [[ $# -ge 2 && "$2" != --* ]] || { echo "Missing value for $1" >&2; exit 2; }
+      if [[ "$1" == --spotify-client-id ]]; then
+        export SPOTIFY_CLIENT_ID="$2"
+      else
+        export SPOTIFY_CLIENT_SECRET="$2"
+      fi
+      shift 2
+      ;;
+    --spotify-client-id=*) export SPOTIFY_CLIENT_ID="${1#*=}"; shift;;
+    --spotify-client-secret=*) export SPOTIFY_CLIENT_SECRET="${1#*=}"; shift;;
     --*)
       forward+=("$1"); shift
-      if [[ $# -gt 0 && "${forward[-1]}" =~ ^--(spotify-client-(id|secret)|max-retries|sleep)$ ]]; then
+      if [[ $# -gt 0 && "${forward[-1]}" =~ ^--(max-retries|sleep)$ ]]; then
         forward+=("${1:-}"); shift
       fi
       ;;
@@ -156,4 +132,4 @@ if [[ ${#files[@]} -eq 0 ]]; then
   exit 2
 fi
 
-exec "$TAGGER" "${files[@]}" "${forward[@]}"
+exec python3 -B "$TAGGER" "${files[@]}" "${forward[@]}"

@@ -45,22 +45,6 @@ need_cmd() {
   }
 }
 
-load_trackrec_conf() {
-  local cfg="$HOME/.config/trackrec/trackrec.conf"
-  [[ -f "$cfg" ]] || return 0
-
-  local line
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line#"${line%%[![:space:]]*}"}"
-    line="${line%"${line##*[![:space:]]}"}"
-    [[ -z "$line" ]] && continue
-    [[ "$line" =~ ^# ]] && continue
-    if [[ "$line" =~ ^TRACKREC_[A-Z0-9_]+= ]]; then
-      eval "$line"
-    fi
-  done < "$cfg"
-}
-
 apply_preset() {
   case "$PRESET" in
     dj)
@@ -165,11 +149,14 @@ if [[ "$WRITE" -eq 1 ]]; then
   fi
 fi
 
-load_trackrec_conf
+need_cmd python3
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+# shellcheck source=bin/trackrec-config.sh
+source "$SCRIPT_DIR/trackrec-config.sh"
+load_trackrec_config "$HOME/.config/trackrec/trackrec.conf"
 
 default_outdir="${TRACKREC_OUTDIR:-}"
-default_outdir="${default_outdir/#\~/$HOME}"
-default_outdir="${default_outdir//\$HOME/$HOME}"
 
 if [[ -z "$default_outdir" ]]; then
   [[ -d "$HOME/recordings" ]] && default_outdir="$HOME/recordings"

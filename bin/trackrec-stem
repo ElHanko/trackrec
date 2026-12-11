@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-CFG_FILE="$HOME/.config/trackrec/trackrec.conf"
-
 INPUT_DIR="${1:-}"
 if [[ -z "$INPUT_DIR" ]]; then
   echo "Usage: trackrec-stem <recordings-dir>" >&2
@@ -23,17 +21,6 @@ TRACKREC_STEM_MODE="off"
 TRACKREC_STEM_CMD=""
 TRACKREC_STEM_REMOTE_HOST=""
 TRACKREC_STEM_REMOTE_BASE=""
-
-load_config() {
-  [[ -f "$CFG_FILE" ]] || return 0
-
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line#"${line%%[![:space:]]*}"}"
-    line="${line%"${line##*[![:space:]]}"}"
-    [[ -z "$line" || "$line" =~ ^# ]] && continue
-    [[ "$line" =~ ^TRACKREC_[A-Z0-9_]+= ]] && eval "$line"
-  done < "$CFG_FILE"
-}
 
 need_cmd() {
   command -v "$1" >/dev/null 2>&1 || {
@@ -69,7 +56,12 @@ resolve_cmd_path() {
   printf '%s\n' "$resolved"
 }
 
-load_config
+need_cmd python3
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+# shellcheck source=bin/trackrec-config.sh
+source "$SCRIPT_DIR/trackrec-config.sh"
+load_trackrec_config "$HOME/.config/trackrec/trackrec.conf"
 
 MODE="${TRACKREC_STEM_MODE:-off}"
 STEM_CMD="${TRACKREC_STEM_CMD:-}"

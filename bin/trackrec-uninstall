@@ -14,6 +14,8 @@ CORE_TOOLS=(
   trackrec-run
   trackrec-session.py
   trackrec_runtime.py
+  trackrec_config.py
+  trackrec-config.sh
   trackrec-setup
   trackrec-status
   trackrec-stem

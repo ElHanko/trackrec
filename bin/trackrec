@@ -10,11 +10,14 @@ run_python_tool() {
   local script="$1"
   shift || true
 
-  if [[ -x "$VENV_PY" ]]; then
-    exec "$VENV_PY" "$script" "$@"
-  else
-    exec "$script" "$@"
+  if [[ -x "$VENV_PY" ]] && "$VENV_PY" -B -c 'from textual.app import App' >/dev/null 2>&1; then
+    exec "$VENV_PY" -B "$script" "$@"
   fi
+  if python3 -B -c 'from textual.app import App' >/dev/null 2>&1; then
+    exec python3 -B "$script" "$@"
+  fi
+  echo "trackrec tui requires Textual for system Python or the project virtual environment." >&2
+  exit 3
 }
 
 cmd="${1:-tui}"
@@ -45,7 +48,8 @@ case "$cmd" in
     exec "$SCRIPT_DIR/trackrec-stem" "$@"
     ;;
   enrich)
-    if [[ ! -x "$SCRIPT_DIR/trackrec-enrich" ]]; then
+    if [[ ! -x "$SCRIPT_DIR/trackrec-enrich" || ! -x "$SCRIPT_DIR/trackrec-enrich-spot" ||
+          ! -f "$SCRIPT_DIR/trackrec-enrich-spot.py" ]]; then
       echo "trackrec enrich is not installed." >&2
       echo "Reinstall with: ./install.sh --with-enrich" >&2
       exit 2

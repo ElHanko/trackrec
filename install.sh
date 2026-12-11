@@ -37,73 +37,37 @@ BIN_DST="$HOME/.local/bin"
 APP_DIR="$HOME/.local/lib/trackrec"
 PROFILE="$HOME/.profile"
 
-VENV_DIR="$PROJECT_DIR/.venv"
-USE_PROJECT_VENV=0
-
 CFG_DIR="$HOME/.config/trackrec"
 CFG_FILE="$CFG_DIR/trackrec.conf"
 ENV_FILE="$CFG_DIR/.env"
+SCRIPT_DIR="$BIN_SRC"
 
-[[ -d "$BIN_SRC" ]] || { echo "ERROR: missing $BIN_SRC" >&2; exit 1; }
-
-mkdir -p "$BIN_DST" "$APP_DIR" "$CFG_DIR"
-chmod 700 "$CFG_DIR" || true
-
-append_cfg_if_missing() {
-  local key="$1"
-  local value="$2"
-  local comment="${3:-}"
-
-  if ! grep -q "^${key}=" "$CFG_FILE" 2>/dev/null; then
-    {
-      echo
-      [[ -n "$comment" ]] && echo "# $comment"
-      echo "${key}=\"${value}\""
-    } >> "$CFG_FILE"
-    echo "Added missing default: ${key}=\"${value}\""
-  fi
-}
-
-set_cfg_value() {
-  local key="$1"
-  local value="$2"
-
-  if grep -q "^${key}=" "$CFG_FILE" 2>/dev/null; then
-    sed -i "s|^${key}=.*|${key}=\"${value}\"|" "$CFG_FILE"
-    echo "Updated: ${key}=\"${value}\""
-  else
-    {
-      echo
-      echo "${key}=\"${value}\""
-    } >> "$CFG_FILE"
-    echo "Added missing default: ${key}=\"${value}\""
-  fi
-}
-
-if [[ "$LINK_MODE" -eq 1 && -t 0 && -t 1 ]]; then
-  echo
-  read -r -p "Use project virtual environment at $VENV_DIR for Python tools? [Y/n]: " reply
-  case "${reply:-Y}" in
-    n|N) USE_PROJECT_VENV=0 ;;
-    *) USE_PROJECT_VENV=1 ;;
-  esac
+for cmd in python3 pactl ffmpeg ffprobe timeout install mv ln readlink find sort stat mktemp; do
+  command -v "$cmd" >/dev/null 2>&1 || { echo "Missing command: $cmd" >&2; exit 3; }
+done
+if ! python3 -B -c 'import sys; assert sys.version_info >= (3, 10); import dbus; from gi.repository import GLib' \
+     >/dev/null 2>&1; then
+  echo "TrackRec requires system Python 3.10+, dbus-python and PyGObject (GLib)." >&2
+  exit 3
+fi
+if [[ "$WITH_ENRICH" -eq 1 ]] && ! python3 -B -c 'import mutagen' >/dev/null 2>&1; then
+  echo "Optional enrichment requires Mutagen for system Python." >&2
+  exit 3
 fi
 
-if [[ "$LINK_MODE" -eq 1 && "$USE_PROJECT_VENV" -eq 1 ]]; then
-  command -v python3 >/dev/null 2>&1 || { echo "ERROR: missing python3" >&2; exit 1; }
-
-  if [[ ! -d "$VENV_DIR" ]]; then
-    echo "Creating virtual environment in $VENV_DIR ..."
-    python3 -m venv "$VENV_DIR"
-  else
-    echo "Virtual environment exists: $VENV_DIR"
+# shellcheck source=bin/trackrec-config.sh
+source "$SCRIPT_DIR/trackrec-config.sh"
+if [[ -L "$CFG_FILE" || ( -e "$CFG_FILE" && ! -f "$CFG_FILE" ) ]]; then
+  echo "Expected a regular configuration file at $CFG_FILE" >&2
+  exit 2
+fi
+load_trackrec_config "$CFG_FILE"
+if [[ "$WITH_ENRICH" -eq 1 ]]; then
+  if [[ -L "$ENV_FILE" || ( -e "$ENV_FILE" && ! -f "$ENV_FILE" ) ]]; then
+    echo "Expected a regular credential file at $ENV_FILE" >&2
+    exit 2
   fi
-
-  [[ -x "$VENV_DIR/bin/python" ]] || { echo "ERROR: missing venv python: $VENV_DIR/bin/python" >&2; exit 1; }
-
-  echo "Installing/updating Textual in project venv ..."
-  "$VENV_DIR/bin/python" -m pip install --upgrade pip >/dev/null
-  "$VENV_DIR/bin/python" -m pip install textual
+  python3 -B "$SCRIPT_DIR/trackrec_config.py" credentials "$ENV_FILE" >/dev/null
 fi
 
 CORE_TOOLS=(
@@ -116,6 +80,8 @@ CORE_TOOLS=(
   trackrec-run
   trackrec-session.py
   trackrec_runtime.py
+  trackrec_config.py
+  trackrec-config.sh
   trackrec-setup
   trackrec-status
   trackrec-stem
@@ -140,46 +106,12 @@ if [[ "$WITH_ENRICH" -eq 1 ]]; then
   ALL_TOOLS+=("${ENRICH_TOOLS[@]}")
 fi
 
-if [[ "$LINK_MODE" -eq 1 ]]; then
-  echo "Linking trackrec files into $APP_DIR ..."
-else
-  echo "Installing trackrec files into $APP_DIR ..."
-fi
-
-install_tool() {
-  local name="$1"
-  local src="$BIN_SRC/$name"
-  local dst="$APP_DIR/$name"
-
-  [[ -f "$src" ]] || { echo "ERROR: missing $src" >&2; exit 1; }
-
-  if [[ "$LINK_MODE" -eq 1 ]]; then
-    ln -sf "$src" "$dst"
-  else
-    install -m 755 "$src" "$dst"
-  fi
-
-  echo "  -> $name"
-}
-
-create_wrapper() {
-  local name="$1"
-  local wrapper="$BIN_DST/$name"
-
-  cat > "$wrapper" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-exec "\$HOME/.local/lib/trackrec/$name" "\$@"
-EOF
-  chmod 755 "$wrapper"
-}
-
 detect_sample_rate() {
   local rate=""
 
   if command -v pw-metadata >/dev/null 2>&1; then
     rate="$(
-      pw-metadata -n settings 0 2>/dev/null \
+      timeout 2 pw-metadata -n settings 0 2>/dev/null \
         | sed -n "s/.*key:'clock\.rate' value:'\([0-9][0-9]*\)'.*/\1/p" \
         | head -n1
     )"
@@ -229,37 +161,100 @@ choose_sample_rate() {
   fi
 }
 
+# Preflight the source files and existing targets before changing the installation.
 for name in "${ALL_TOOLS[@]}"; do
-  install_tool "$name"
+  [[ -f "$BIN_SRC/$name" ]] || { echo "Missing file: $BIN_SRC/$name" >&2; exit 1; }
+  [[ ! -d "$APP_DIR/$name" ]] || { echo "Expected a file at $APP_DIR/$name" >&2; exit 1; }
 done
+for name in "${ENRICH_TOOLS[@]}"; do
+  [[ ! -d "$APP_DIR/$name" ]] || { echo "Expected a file at $APP_DIR/$name" >&2; exit 1; }
+done
+for name in "${WRAPPER_TOOLS[@]}"; do
+  [[ ! -d "$BIN_DST/$name" ]] || { echo "Expected a file at $BIN_DST/$name" >&2; exit 1; }
+done
+
+INITIAL_SAMPLE_RATE=44100
+if [[ ! -v TRACKREC_SAMPLE_RATE ]]; then
+  DETECTED_SAMPLE_RATE="$(detect_sample_rate || true)"
+  if [[ -t 0 && -t 1 ]]; then
+    INITIAL_SAMPLE_RATE="$(choose_sample_rate "$DETECTED_SAMPLE_RATE")"
+  else
+    INITIAL_SAMPLE_RATE="${DETECTED_SAMPLE_RATE:-44100}"
+  fi
+fi
+
+defaults=(
+  'TRACKREC_OUTDIR=$HOME/recordings' TRACKREC_MIN_SECONDS=30
+  TRACKREC_FORMAT=flac TRACKREC_COMP=5 TRACKREC_MP3_BITRATE=320k
+  "TRACKREC_SAMPLE_RATE=$INITIAL_SAMPLE_RATE" TRACKREC_AUTOSKIP=0 TRACKREC_AUTOSKIP_DELAY=5
+  TRACKREC_LISTEN=0 TRACKREC_FOLLOW=1 TRACKREC_FOLLOW_INTERVAL=1
+  TRACKREC_DEDUPE=1 TRACKREC_FORCE_VOLUME=1
+  TRACKREC_STEM_MODE=off TRACKREC_STEM_CMD= TRACKREC_STEM_REMOTE_HOST= TRACKREC_STEM_REMOTE_BASE=
+)
+if [[ "$WITH_ENRICH" -eq 1 ]]; then
+  defaults+=(TRACKREC_ENRICH_WRITE=1 TRACKREC_ENRICH_FORCE=0 TRACKREC_ENRICH_SET_YEAR=1
+            TRACKREC_ENRICH_SET_DATE=0 TRACKREC_ENRICH_SET_GENRE=0 TRACKREC_ENRICH_DJ=0)
+fi
+updates=("TRACKREC_TUI_ENABLE_ENRICH=$WITH_ENRICH")
+for assignment in "${defaults[@]}"; do
+  if [[ ! -v ${assignment%%=*} ]]; then
+    updates+=("$assignment")
+  fi
+done
+
+mkdir -p -- "${TRACKREC_OUTDIR:-$HOME/recordings}"
+mkdir -p -- "$CFG_DIR" "$BIN_DST" "$APP_DIR"
+chmod 700 -- "$CFG_DIR"
+
+staging="$(mktemp -d -- "$APP_DIR/.install.XXXXXXXX")"
+trap 'rm -rf -- "$staging"' EXIT
+for name in "${ALL_TOOLS[@]}"; do
+  if [[ "$LINK_MODE" -eq 1 ]]; then
+    ln -sfnT -- "$BIN_SRC/$name" "$APP_DIR/$name"
+  else
+    install -m 755 -- "$BIN_SRC/$name" "$staging/$name"
+    mv -fT -- "$staging/$name" "$APP_DIR/$name"
+  fi
+done
+
+if [[ "$WITH_ENRICH" -eq 0 ]]; then
+  for name in "${ENRICH_TOOLS[@]}"; do
+    rm -f -- "$APP_DIR/$name"
+  done
+  rm -f -- "$HOME/.local/share/applications/trackrec-enrich-recordings.desktop" \
+    "$HOME/.local/bin/trackrec-launcher/enrich-recordings.sh"
+fi
 
 LEGACY_WRAPPERS=(
-  trackrec-run
-  trackrec-status
-  trackrec-stop
-  trackrec-setup
-  trackrec-route
-  trackrec-listen-on
-  trackrec-listen-off
-  trackrec-normalize
-  trackrec-stem
-  trackrec-tui
-  trackrec-enrich
+  trackrec-run trackrec-status trackrec-stop trackrec-setup trackrec-route
+  trackrec-listen-on trackrec-listen-off trackrec-normalize trackrec-stem trackrec-tui trackrec-enrich
 )
-
-echo
-echo "Removing legacy wrappers from $BIN_DST ..."
 for name in "${LEGACY_WRAPPERS[@]}"; do
-  rm -f "$BIN_DST/$name"
-  echo "  -> $name"
+  rm -f -- "$BIN_DST/$name"
 done
 
-echo
-echo "Creating command wrappers in $BIN_DST ..."
 for name in "${WRAPPER_TOOLS[@]}"; do
-  create_wrapper "$name"
-  echo "  -> $name"
+  cat > "$staging/wrapper" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+exec "\$HOME/.local/lib/trackrec/$name" "\$@"
+EOF
+  chmod 755 -- "$staging/wrapper"
+  mv -fT -- "$staging/wrapper" "$BIN_DST/$name"
 done
+
+python3 -B "$SCRIPT_DIR/trackrec_config.py" write "$CFG_FILE" "${updates[@]}"
+if [[ "$WITH_ENRICH" -eq 1 ]]; then
+  if [[ ! -f "$ENV_FILE" ]]; then
+    (umask 077; cat > "$ENV_FILE" <<'ENV'
+# Optional enrichment credentials. Keep this file private.
+SPOTIFY_CLIENT_ID=
+SPOTIFY_CLIENT_SECRET=
+ENV
+    )
+  fi
+  chmod 600 -- "$ENV_FILE"
+fi
 
 if ! grep -q 'HOME/.local/bin' "$PROFILE" 2>/dev/null; then
   echo "Updating $PROFILE to include ~/.local/bin in PATH ..."
@@ -277,214 +272,12 @@ else
   echo "$PROFILE already mentions ~/.local/bin"
 fi
 
-echo
-echo "Config directory: $CFG_DIR"
 
-created_cfg=0
-DETECTED_SAMPLE_RATE=""
-INITIAL_SAMPLE_RATE="44100"
-
-if DETECTED_SAMPLE_RATE="$(detect_sample_rate)"; then
-  :
+if ! python3 -B -c 'from textual.app import App' >/dev/null 2>&1 &&
+   { [[ "$LINK_MODE" -ne 1 || ! -x "$PROJECT_DIR/.venv/bin/python" ]] ||
+     ! "$PROJECT_DIR/.venv/bin/python" -B -c 'from textual.app import App' >/dev/null 2>&1; }; then
+  echo "Optional TUI requires Textual. The recording CLI is installed." >&2
 fi
 
-NEED_SAMPLE_RATE_CHOICE=0
-if [[ ! -f "$CFG_FILE" ]] || ! grep -q '^TRACKREC_SAMPLE_RATE=' "$CFG_FILE" 2>/dev/null; then
-  NEED_SAMPLE_RATE_CHOICE=1
-fi
-
-if [[ "$NEED_SAMPLE_RATE_CHOICE" -eq 1 ]]; then
-  if [[ -t 0 && -t 1 ]]; then
-    INITIAL_SAMPLE_RATE="$(choose_sample_rate "$DETECTED_SAMPLE_RATE")"
-  elif [[ "$DETECTED_SAMPLE_RATE" == "44100" || "$DETECTED_SAMPLE_RATE" == "48000" ]]; then
-    INITIAL_SAMPLE_RATE="$DETECTED_SAMPLE_RATE"
-  fi
-
-  echo "Using initial sample rate: ${INITIAL_SAMPLE_RATE} Hz"
-fi
-
-if [[ ! -f "$CFG_FILE" ]]; then
-  cat > "$CFG_FILE" <<CFG
-# trackrec defaults (loaded by trackrec-run)
-# CLI flags always override these values.
-
-TRACKREC_OUTDIR="$HOME/recordings"
-TRACKREC_MIN_SECONDS="30"
-
-# Output format: flac or mp3
-TRACKREC_FORMAT="flac"
-
-# FLAC compression level (only used with TRACKREC_FORMAT="flac")
-TRACKREC_COMP="5"
-
-# MP3 bitrate (only used with TRACKREC_FORMAT="mp3")
-TRACKREC_MP3_BITRATE="320k"
-
-TRACKREC_SAMPLE_RATE="$INITIAL_SAMPLE_RATE"
-
-TRACKREC_AUTOSKIP="0"
-TRACKREC_AUTOSKIP_DELAY="5"
-
-TRACKREC_LISTEN="0"
-
-TRACKREC_FOLLOW="1"
-TRACKREC_FOLLOW_INTERVAL="1"
-
-# default ON (recommended)
-TRACKREC_DEDUPE="1"
-
-# force matched app stream volume to 100% before recording
-TRACKREC_FORCE_VOLUME="1"
-
-# TUI feature flags
-TRACKREC_TUI_ENABLE_ENRICH="0"
-
-# Stem processing (external tool integration)
-TRACKREC_STEM_MODE="off"
-TRACKREC_STEM_CMD=""
-TRACKREC_STEM_REMOTE_HOST=""
-TRACKREC_STEM_REMOTE_BASE=""
-CFG
-  chmod 600 "$CFG_FILE" || true
-  created_cfg=1
-  echo "Created defaults: $CFG_FILE"
-else
-  echo "Defaults exist: $CFG_FILE"
-fi
-
-append_cfg_if_missing "TRACKREC_FORCE_VOLUME" "1" "force matched app stream volume to 100% before recording"
-append_cfg_if_missing "TRACKREC_SAMPLE_RATE" "$INITIAL_SAMPLE_RATE" "capture sample rate in Hz"
-append_cfg_if_missing "TRACKREC_AUTOSKIP" "0" "automatically skip to the next track when a duplicate is detected"
-append_cfg_if_missing "TRACKREC_AUTOSKIP_DELAY" "5" "delay in seconds before triggering MPRIS Next on duplicate autoskip"
-append_cfg_if_missing "TRACKREC_FORMAT" "flac" "output format: flac or mp3"
-append_cfg_if_missing "TRACKREC_TUI_ENABLE_ENRICH" "0" "TUI feature flags"
-append_cfg_if_missing "TRACKREC_STEM_MODE" "off" "stem processing mode: off, local, remote"
-append_cfg_if_missing "TRACKREC_STEM_CMD" "" "external stem command"
-append_cfg_if_missing "TRACKREC_STEM_REMOTE_HOST" "" "ssh host alias for remote stem processing"
-append_cfg_if_missing "TRACKREC_STEM_REMOTE_BASE" "" "remote base directory for stem jobs"
-
-if [[ "$created_cfg" -eq 1 ]]; then
-  mkdir -p "$HOME/recordings" || true
-else
-  outdir="$(grep -E '^TRACKREC_OUTDIR=' "$CFG_FILE" | head -n1 | cut -d= -f2- | sed 's/^"//;s/"$//')"
-  outdir="${outdir/#\~/$HOME}"
-  outdir="${outdir//\$HOME/$HOME}"
-  [[ -n "$outdir" ]] && mkdir -p "$outdir" || true
-fi
-
-if [[ "$WITH_ENRICH" -eq 1 ]]; then
-  set_cfg_value "TRACKREC_TUI_ENABLE_ENRICH" "1"
-else
-  set_cfg_value "TRACKREC_TUI_ENABLE_ENRICH" "0"
-fi
-
-if [[ "$WITH_ENRICH" -eq 1 ]]; then
-  if [[ ! -f "$ENV_FILE" ]]; then
-    cat > "$ENV_FILE" <<'ENV'
-# trackrec-enrich credentials (optional)
-# Requires Spotify Developer credentials (client credentials flow).
-# Create an app in your Spotify Developer dashboard and paste the values below.
-# Keep this file private (chmod 600). Do NOT commit it.
-
-SPOTIFY_CLIENT_ID=
-SPOTIFY_CLIENT_SECRET=
-ENV
-    chmod 600 "$ENV_FILE" || true
-    echo "Created enrichment .env template: $ENV_FILE"
-  else
-    echo "Enrichment .env exists: $ENV_FILE"
-  fi
-
-  append_cfg_if_missing "TRACKREC_ENRICH_WRITE" "1" "Enrich defaults"
-  append_cfg_if_missing "TRACKREC_ENRICH_FORCE" "0" "force overwrite existing enrich tags"
-  append_cfg_if_missing "TRACKREC_ENRICH_SET_YEAR" "1" "write standard year tag from Spotify release date"
-  append_cfg_if_missing "TRACKREC_ENRICH_SET_DATE" "0" "write standard date tag from Spotify release date"
-  append_cfg_if_missing "TRACKREC_ENRICH_SET_GENRE" "0" "write standard genre tag from Spotify artist genres"
-  append_cfg_if_missing "TRACKREC_ENRICH_DJ" "0" "write DJ-friendly bpm and initialkey tags"
-fi
-
-if [[ "$LINK_MODE" -eq 1 && "$USE_PROJECT_VENV" -eq 1 ]]; then
-  cat <<NOTE
-
-trackrec-tui is configured to use the project virtual environment:
-  $VENV_DIR
-
-NOTE
-else
-  cat <<'NOTE'
-
-trackrec-tui uses system python in this install mode.
-Make sure required Python packages are installed manually.
-
-NOTE
-fi
-
-if [[ "$WITH_ENRICH" -eq 1 ]]; then
-  cat <<'NOTE'
-
-Enrichment is OPTIONAL and not part of the recording pipeline.
-
-To use:
-  1) Install dependency:
-       sudo apt install python3-mutagen
-  2) Create Spotify Developer credentials (client id/secret)
-  3) Fill:
-       ~/.config/trackrec/.env
-  4) Run:
-       trackrec enrich [<recordings-dir>] --write
-
-NOTE
-else
-  cat <<'NOTE'
-
-Optional enrichment (not installed by default):
-  ./install.sh --with-enrich
-
-Requires:
-  - sudo apt install python3-mutagen
-  - Spotify Developer credentials (client id/secret)
-
-NOTE
-fi
-cat <<'NOTE'
-
-Optional stem processing is supported via an external tool.
-
-Configure these keys in:
-  ~/.config/trackrec/trackrec.conf
-
-  TRACKREC_STEM_MODE="off|local|remote"
-  TRACKREC_STEM_CMD=""
-  TRACKREC_STEM_REMOTE_HOST=""
-  TRACKREC_STEM_REMOTE_BASE=""
-
-Examples:
-  local:
-    TRACKREC_STEM_MODE="local"
-    TRACKREC_STEM_CMD="/path/to/stem-batch.sh"
-
-  remote:
-    TRACKREC_STEM_MODE="remote"
-    TRACKREC_STEM_CMD="/path/to/stem-batch.sh"
-    TRACKREC_STEM_REMOTE_HOST="your-ssh-host-alias"
-    TRACKREC_STEM_REMOTE_BASE="/path/to/remote/stem-jobs"
-
-NOTE
-echo
-echo "Done."
-echo "Open a new login shell (or run: source ~/.profile) then test:"
-echo "  trackrec"
-echo "  trackrec run spotify"
-echo "  trackrec status --watch"
-if [[ "$WITH_ENRICH" -eq 1 ]]; then
-  echo "  trackrec enrich --write"
-fi
-echo
-echo "Installed files:"
-echo "  $APP_DIR"
-echo
-echo "Edit defaults here:"
-echo "  $CFG_FILE"
-echo
-echo "To uninstall later run:"
-echo "  trackrec uninstall"
+printf 'Installed TrackRec in %s\nConfiguration in %s\n' "$APP_DIR" "$CFG_FILE"
+printf 'Use trackrec help for commands and trackrec uninstall to remove the installation.\n'

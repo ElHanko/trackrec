@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import os
 import signal
 import sys
@@ -9,8 +10,11 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from rich.text import Text
 from textual.app import App, ComposeResult
-from textual.widgets import Footer, Header, Static, Input
+from textual.screen import ModalScreen
+from textual.widgets import Footer, Header, Input, Label, Static
+from trackrec_config import expand_home, load_config, save_config
 from trackrec_runtime import STOP_TIMEOUT, read_recording
 
 SCRIPT_PATH = Path(__file__).resolve()
@@ -21,6 +25,25 @@ TRACKREC_ENRICH = SCRIPT_DIR / "trackrec-enrich"
 TRACKREC_STEM = SCRIPT_DIR / "trackrec-stem"
 
 CONFIG_FILE = Path.home() / ".config" / "trackrec" / "trackrec.conf"
+
+
+class ConfigValueScreen(ModalScreen[str | None]):
+    BINDINGS = [("escape", "cancel", "Cancel")]
+
+    def __init__(self, key, value):
+        super().__init__()
+        self.key = key
+        self.value = value
+
+    def compose(self) -> ComposeResult:
+        yield Label(self.key)
+        yield Input(value=self.value)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self.dismiss(event.value)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
 
 
 class TrackrecTUI(App):
@@ -55,7 +78,6 @@ class TrackrecTUI(App):
     read_output_task: Optional[asyncio.Task] = None
     owns_process: bool = False
     current_job: str = "idle"   # idle | record | enrich | stem
-    log_lines: list[str] = []
     status: dict[str, str] = {}
     config: dict[str, str] = {}
 
@@ -69,6 +91,8 @@ class TrackrecTUI(App):
         yield Footer()
 
     async def on_mount(self) -> None:
+        self.log_lines = deque(maxlen=10)
+        self.main_panel = self.query_one("#main", Static)
         self.load_config()
         self.rebuild_config_keys()
         self.set_interval(1, self.refresh_view)
@@ -78,15 +102,13 @@ class TrackrecTUI(App):
         if self.read_output_task and not self.read_output_task.done():
             self.read_output_task.cancel()
 
-    def load_config(self) -> None:
-        self.config = {}
-        if CONFIG_FILE.exists():
-            for raw_line in CONFIG_FILE.read_text(encoding="utf-8").splitlines():
-                line = raw_line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                key, value = line.split("=", 1)
-                self.config[key.strip()] = value.strip().strip('"').strip("'")
+    def load_config(self) -> bool:
+        try:
+            self.config = load_config(CONFIG_FILE)
+        except (OSError, ValueError) as exc:
+            self.log_line(f"config could not be loaded: {exc}")
+            return False
+        return True
 
     def rebuild_config_keys(self) -> None:
         preferred_order = [
@@ -142,23 +164,11 @@ class TrackrecTUI(App):
             self.config_index = max(0, len(self.config_keys) - 1)
 
     def save_config(self) -> None:
-        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-
-        lines = [
-            "# trackrec defaults (saved by trackrec-tui)",
-            "# CLI flags always override these values.",
-            "",
-        ]
-        for key in self.config_keys:
-            value = self.config.get(key, "")
-            lines.append(f'{key}="{value}"')
-
-        for key in sorted(self.config.keys()):
-            if key not in self.config_keys:
-                value = self.config.get(key, "")
-                lines.append(f'{key}="{value}"')
-
-        CONFIG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        try:
+            save_config(CONFIG_FILE, self.config)
+        except (OSError, ValueError) as exc:
+            self.log_line(f"config could not be saved: {exc}")
+            return
         self.log_line("config saved")
 
     def read_status(self) -> None:
@@ -277,7 +287,7 @@ class TrackrecTUI(App):
         if not self.log_lines:
             lines.append("(no live output in this session)")
         else:
-            for line in self.log_lines[-10:]:
+            for line in self.log_lines:
                 lines.append(self.truncate(line, 70))
 
         return "\n".join(lines)
@@ -296,8 +306,9 @@ class TrackrecTUI(App):
                 lines.append(f"{prefix} {key:<24} {self.truncate(value, 40)}")
 
         lines.append("")
-        lines.append("up/down: select   enter/space: toggle bool   s: save   q: back")
-        lines.append("non-boolean editing not implemented yet")
+        lines.append("up/down: select   enter/space: toggle bool   e: edit   s: save   q: back")
+        if self.log_lines:
+            lines.append(self.log_lines[-1])
         return "\n".join(lines)
 
     def render_view(self) -> str:
@@ -307,14 +318,15 @@ class TrackrecTUI(App):
 
     def refresh_view(self) -> None:
         self.read_status()
-        self.query_one("#main", Static).update(self.render_view())
+        self.main_panel.update(Text(self.render_view()))
 
     def log_line(self, msg: str) -> None:
-        self.log_lines.append(msg)
-        self.refresh_view()
+        self.log_lines.append(self.truncate(msg, 512))
 
     async def action_start(self) -> None:
-        if self.view != "main":
+        if self.view == "config":
+            self.save_config()
+            self.refresh_view()
             return
         if self.process and self.process.returncode is None:
             self.log_line("another job is already running")
@@ -338,7 +350,8 @@ class TrackrecTUI(App):
         self.read_output_task = asyncio.create_task(self.read_output(proc, "record"))
 
     async def action_enrich(self) -> None:
-        if self.view != "main":
+        if self.view == "config":
+            self.edit_current_config()
             return
 
         if not self.enrich_enabled():
@@ -353,7 +366,7 @@ class TrackrecTUI(App):
             self.log_line("trackrec-enrich is not installed")
             return
 
-        outdir = self.config.get("TRACKREC_OUTDIR", str(Path.home() / "recordings"))
+        outdir = expand_home(self.config.get("TRACKREC_OUTDIR") or "~/recordings")
         cmd = [str(TRACKREC_ENRICH), outdir]
 
         if self.config.get("TRACKREC_ENRICH_WRITE", "0") == "1":
@@ -403,7 +416,7 @@ class TrackrecTUI(App):
             self.log_line("trackrec-stem is not installed")
             return
 
-        outdir = self.config.get("TRACKREC_OUTDIR", str(Path.home() / "recordings"))
+        outdir = expand_home(self.config.get("TRACKREC_OUTDIR") or "~/recordings")
         cmd = [str(TRACKREC_STEM), outdir]
 
         self.log_line(f"$ {' '.join(cmd)}")
@@ -508,9 +521,9 @@ class TrackrecTUI(App):
         self.refresh_view()
 
     async def action_reload(self) -> None:
-        self.load_config()
-        self.rebuild_config_keys()
-        self.log_line("config reloaded")
+        if self.load_config():
+            self.rebuild_config_keys()
+            self.log_line("config reloaded")
         self.refresh_view()
 
     async def action_clear(self) -> None:
@@ -519,7 +532,7 @@ class TrackrecTUI(App):
         self.log_lines.clear()
         self.refresh_view()
 
-    async def edit_current_config(self) -> None:
+    def edit_current_config(self) -> None:
         if not self.config_keys:
             return
 
@@ -527,20 +540,15 @@ class TrackrecTUI(App):
         if self.is_bool_key(key):
             return
 
-        current_value = self.config.get(key, "")
+        def set_value(value):
+            if value is not None:
+                self.config[key] = value
+                self.refresh_view()
 
-        input_widget = Input(value=current_value, placeholder=key)
-        await self.push_screen_wait(input_widget)  # likely unsupported for plain Input
-        # Fallback below if needed
+        self.push_screen(ConfigValueScreen(key, self.config[key]), set_value)
 
     async def on_key(self, event) -> None:
-        if self.view != "config":
-            return
-
-        if not self.config_keys:
-            if event.key == "q":
-                self.view = "main"
-                self.refresh_view()
+        if self.view != "config" or not self.config_keys or isinstance(self.screen, ConfigValueScreen):
             return
 
         if event.key == "up":
@@ -563,32 +571,6 @@ class TrackrecTUI(App):
             event.prevent_default()
             return
 
-        if event.key == "e":
-            key = self.config_keys[self.config_index]
-            if not self.is_bool_key(key):
-                current_value = self.config.get(key, "")
-                new_value = await self.prompt_edit_value(key, current_value)
-                if new_value is not None:
-                    self.config[key] = new_value
-                    self.refresh_view()
-            event.prevent_default()
-            return
-
-        if event.key == "s":
-            self.save_config()
-            self.refresh_view()
-            event.prevent_default()
-            return
-
-        if event.key == "q":
-            self.view = "main"
-            self.refresh_view()
-            event.prevent_default()
-            return
-
-    async def prompt_edit_value(self, key: str, current_value: str) -> Optional[str]:
-        return None
-
     async def action_quit(self) -> None:
         if self.view == "config":
             self.view = "main"
@@ -598,6 +580,11 @@ class TrackrecTUI(App):
         if self.owns_process and self.current_job == "record":
             if not await self.stop_recording():
                 return
+
+        if self.current_job in {"enrich", "stem"} and self.process and self.process.returncode is None:
+            self.log_line(f"wait for {self.current_job} to finish before quitting")
+            self.refresh_view()
+            return
 
         if self.read_output_task and not self.read_output_task.done():
             self.read_output_task.cancel()
